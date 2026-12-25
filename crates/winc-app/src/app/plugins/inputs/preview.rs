@@ -124,7 +124,7 @@ impl PluginInputDialog {
                     .find(|(seen, _)| *seen == variable)
                     .map(|(_, value)| value.clone())
             }
-            Reference::Nearest(_) | Reference::Unknown(_) => None,
+            Reference::Nearest(_) | Reference::Unknown(_) | Reference::Prompt => None,
         }
     }
 

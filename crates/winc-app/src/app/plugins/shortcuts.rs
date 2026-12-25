@@ -145,6 +145,7 @@ impl Shortcuts {
         lookup: impl Fn(&str) -> Option<&'static Language>,
         notes: &mut [Vec<String>],
         patterns: &mut BTreeSet<String>,
+        root: Option<&std::path::Path>,
     ) -> Self {
         let enabled = plugins.clone().map(|(index, _, plugin)| (index, plugin));
         let user = UserKeys::read(config, enabled.clone(), active, notes);
@@ -155,7 +156,7 @@ impl Shortcuts {
         let mut assigned: Vec<(Assigned, winc_keymap::Keys)> = Vec::new();
         let mut other_hosts: HashMap<(u8, Stroke), Bindings> = HashMap::new();
         // 与 `out.conditions` 一一对应的清单条件，用于判断同一插件的两个条目是否条件不同。
-        let mut sources: Vec<&When> = Vec::new();
+        let mut sources: Vec<When> = Vec::new();
         for (index, installed, plugin) in plugins {
             let problems = &mut notes[index];
             'bindings: for (row, binding) in plugin.keybindings.iter().enumerate() {
@@ -308,7 +309,7 @@ impl Shortcuts {
                     }
                     out.conditions
                         .push(Conditions::of(&binding.when, plugin, config));
-                    sources.push(&binding.when);
+                    sources.push(binding.when.clone());
                     out.conditions.len() - 1
                 });
                 // 同一插件中条件不同的两个条目不冲突，按清单顺序依次判断。
@@ -357,6 +358,48 @@ impl Shortcuts {
                         target = spec,
                         languages = languages
                     ));
+                }
+            }
+        }
+        let external = winc_config::external::load_merged_tools(root);
+        for tool in external.tools {
+            for binding in tool.keybindings {
+                let KeybindingTarget::Command(id) = &binding.target else {
+                    continue;
+                };
+                let Some(target) = active
+                    .command_ids
+                    .get(id)
+                    .and_then(|indices| indices.first().copied())
+                    .map(PluginKey::Command)
+                else {
+                    continue;
+                };
+                let Some(keys) = winc_keymap::parse_spec(&binding.key) else {
+                    continue;
+                };
+                if !binding.platforms.contains(Platform::LOCAL) {
+                    continue;
+                }
+                let when = (binding.when != When::default()).then(|| {
+                    add_patterns(patterns, &binding.when);
+                    out.conditions.push(Conditions::new(&binding.when, true));
+                    sources.push(binding.when.clone());
+                    out.conditions.len() - 1
+                });
+                let entry = Binding {
+                    second: keys.1,
+                    target,
+                    plugin: usize::MAX,
+                    when,
+                };
+                let inserted = out
+                    .keys
+                    .entry(keys.0)
+                    .or_default()
+                    .insert(keys, entry, None, &|_| false);
+                if inserted.any {
+                    assigned.push((Assigned::Target(id.clone()), keys));
                 }
             }
         }

@@ -1,0 +1,59 @@
+{
+  "overrides": {},
+  "tools": {
+    "testCandidates": [
+      {
+        "bin": "cargo",
+        "args": [
+          "test",
+          "--workspace",
+          "--locked",
+          "--no-fail-fast"
+        ],
+        "label": "cargo test --workspace --locked --no-fail-fast"
+      }
+    ]
+  },
+  "arch": {
+    "rules": [
+      {
+        "from": "^crates/winc-core/",
+        "to": "^(winc_app|winc_editor|winc_config|winc_layout|winc_keymap)$",
+        "why": "winc-core 是底层文本/编辑核心，不得依赖上层 UI/配置 crate"
+      },
+      {
+        "from": "^crates/winc-config/",
+        "to": "^(winc_app|winc_editor|winc_layout)$",
+        "why": "winc-config 只提供配置与校验，不得依赖应用层/编辑器层"
+      },
+      {
+        "from": "^crates/winc-i18n/",
+        "to": "^(winc_app|winc_editor|winc_config|winc_layout|winc_keymap)$",
+        "why": "winc-i18n 是底层文案 crate，不得依赖其他 workspace crate"
+      },
+      {
+        "from": "^crates/winc-layout/",
+        "to": "^winc_app$",
+        "why": "winc-layout 不得依赖应用层 winc-app"
+      },
+      {
+        "from": "^crates/winc-keymap/",
+        "to": "^winc_app$",
+        "why": "winc-keymap 不得依赖应用层 winc-app"
+      }
+    ],
+    "imports": [
+      "^\\s*(?:pub\\s+)?use\\s+([A-Za-z_][A-Za-z0-9_]*)::",
+      "^\\s*extern\\s+crate\\s+([A-Za-z_][A-Za-z0-9_]*)"
+    ],
+    "extensions": [
+      ".rs"
+    ]
+  },
+  "perf": {
+    "skip": "External Tools 配置/宏/UI 功能，不改变启动、滚动、查找等性能路径；无需性能基线"
+  },
+  "architecture": {
+    "file": "docs/architecture.md"
+  }
+}

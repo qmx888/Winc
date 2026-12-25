@@ -100,7 +100,7 @@ impl ButtonLocation {
 }
 
 /// 插件菜单项及其显示条件。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Menu {
     /// 执行目标。
     pub target: KeybindingTarget,
@@ -135,7 +135,7 @@ impl ButtonIcon {
 }
 
 /// 插件按钮及其显示条件。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Button {
     /// 执行目标。
     pub target: KeybindingTarget,

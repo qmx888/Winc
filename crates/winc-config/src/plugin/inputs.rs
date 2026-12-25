@@ -247,7 +247,7 @@ impl Input {
                 Reference::Unknown(name) => {
                     return Err(Reason::UnknownVariable(format!("${{{name}}}")).into());
                 }
-                Reference::Context(_) => {}
+                Reference::Context(_) | Reference::Prompt => {}
             }
         }
         Ok(())

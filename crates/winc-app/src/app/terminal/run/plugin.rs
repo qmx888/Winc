@@ -69,10 +69,17 @@ impl App {
             return started;
         }
         let at = self.plugin_command_context_at(target);
-        if !command.inputs.is_empty() {
+        let prompt_count = command
+            .command
+            .fields()
+            .flat_map(winc_config::plugin::references)
+            .filter(|(_, reference)| matches!(reference, Some(Reference::Prompt)))
+            .count();
+        if !command.inputs.is_empty() || prompt_count > 0 {
             let project = at.root.map(Path::to_path_buf);
             let base_dir = at.root.or_else(|| at.file_dir()).map(Path::to_path_buf);
-            if !force_dialog
+            if prompt_count == 0
+                && !force_dialog
                 && let Some(resolved) = self.try_remembered_command_inputs(
                     &command,
                     project.as_deref(),
@@ -184,7 +191,15 @@ impl App {
             .then(std::env::home_dir)
             .flatten()
             .and_then(|home| home.to_str().map(str::to_owned));
-        let text = |reference: Reference<'_>| match reference {
+        let prompts: Vec<String> = (0..)
+            .map_while(|index| {
+                inputs
+                    .get(&format!("prompt:{index}"))
+                    .map(|item| item.substituted.clone())
+            })
+            .collect();
+        let mut prompt_index = 0usize;
+        let mut text = |reference: Reference<'_>| match reference {
             Reference::Setting(key) if command.secret_settings.contains(key) => {
                 Some(secrets::marker(key))
             }
@@ -210,17 +225,24 @@ impl App {
                 .iter()
                 .find(|(marker, _)| marker == name)
                 .and_then(|(_, level)| native_path(level)),
+            Reference::Prompt => {
+                let value = prompts.get(prompt_index).cloned();
+                if value.is_some() {
+                    prompt_index += 1;
+                }
+                value
+            }
             Reference::Unknown(_) => None,
         };
         // 值为空的选项代入 `auto`，开头的 `~/` 与路径设置一样只在本机展开。这样的引用按文字
         // 代入一个参数，不按空值去掉。
         let auto = |reference: Reference<'_>| command.auto(reference, inputs, at.platform);
-        let get = |reference: Reference<'_>| match (auto(reference), &home) {
+        let mut get = |reference: Reference<'_>| match (auto(reference), &home) {
             (Some(value), Some(home)) => Some(winc_config::plugin::expand_home(value, home)),
             (Some(value), None) => Some(value.to_owned()),
             (None, _) => text(reference),
         };
-        let items = |reference: Reference<'_>| match auto(reference) {
+        let mut items = |reference: Reference<'_>| match auto(reference) {
             Some(_) => None,
             None => command.arguments(reference, inputs),
         };
@@ -231,7 +253,7 @@ impl App {
             (&command.command.run, command.command.shell, spawned),
             &folder,
             kind,
-            (get, items),
+            (&mut get, &mut items),
             (at.file_dir(), at.root, command.plugin_dir.as_deref()),
             at.targets.iter().map(PathBuf::as_path).chain(at.file),
             |reference| match reference {
@@ -291,7 +313,7 @@ impl App {
                     &command.command.output,
                     (at.io_document, at.app.editor.active().map(|doc| doc.id)),
                     (&folder, &run_working_directory(&config, &folder)),
-                    |path| Some(output_relative(&folder, substitute(path, get)?)),
+                    |path| Some(output_relative(&folder, substitute(path, &mut get)?)),
                 )?,
                 mask: secrets::input_secrets(command, inputs),
                 save_run: command
@@ -631,11 +653,7 @@ impl<'a> PluginCommandContext<'a> {
     fn selection(&self) -> Option<ropey::RopeSlice<'_>> {
         let doc = self.io_document?;
         let range = doc.selection.range();
-        if range.is_empty() || range.len() > 64 * 1024 {
-            return None;
-        }
-        let slice = doc.text().rope()?.get_slice(range)?;
-        (slice.len_bytes() <= 64 * 1024).then_some(slice)
+        doc.text().rope()?.get_slice(range)
     }
 
     /// 返回光标或选区端点的行号或列号，从一开始。列号按行首起的 Unicode 标量值计，与状态栏
@@ -659,16 +677,31 @@ impl<'a> PluginCommandContext<'a> {
 
     pub(in crate::app) fn value(&self, variable: ContextVariable) -> Option<String> {
         let path = || native_path(self.file?);
+        let relative = |path: &Path| -> Option<String> {
+            let root = self.root?;
+            let relative = path.strip_prefix(root).ok();
+            match relative {
+                Some(relative) if relative.as_os_str().is_empty() => Some(".".to_owned()),
+                Some(relative) => native_path(relative),
+                None => native_path(path),
+            }
+        };
         match variable {
             ContextVariable::FilesPaths | ContextVariable::FilesNames => None,
             ContextVariable::ProjectRoot => native_path(self.root?),
+            ContextVariable::ProjectName => self
+                .root?
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
             ContextVariable::FilePath => path(),
+            ContextVariable::FilePathRelativeToProjectRoot => relative(self.file?),
             ContextVariable::FileDir => native_path(self.file_dir()?),
+            ContextVariable::FileDirRelativeToProjectRoot => relative(self.file_dir()?),
             ContextVariable::SelectionText => self
                 .large_selection
                 .map(str::to_owned)
                 .or_else(|| Some(self.selection()?.to_string())),
-
             ContextVariable::FileName => Some(winc_editor::file_name(self.file?)?.into_owned()),
             ContextVariable::FileStem => {
                 let name = winc_editor::file_name(self.file?)?;
@@ -680,6 +713,18 @@ impl<'a> PluginCommandContext<'a> {
                     .filter(|(stem, _)| !stem.is_empty())
                     .map_or(name.as_ref(), |(stem, _)| stem);
                 Some(stem.to_owned())
+            }
+            ContextVariable::FileExtension => {
+                if self.directory {
+                    return Some(String::new());
+                }
+                let name = winc_editor::file_name(self.file?)?;
+                Some(
+                    name.rsplit_once('.')
+                        .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
+                        .map_or("", |(_, extension)| extension)
+                        .to_owned(),
+                )
             }
             ContextVariable::FileLine
             | ContextVariable::FileColumn

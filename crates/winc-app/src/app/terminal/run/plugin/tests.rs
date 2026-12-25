@@ -89,19 +89,20 @@ fn plugin_context_uses_clicked_file_folder_and_tab() {
     assert_eq!(context.value(ContextVariable::FileDir), native_path(&root));
 
     app.editor.active_mut().unwrap().selection = winc_core::Selection::point(0);
-    assert!(
+    assert_eq!(
         app.plugin_command_context()
             .value(ContextVariable::SelectionText)
-            .is_none()
+            .as_deref(),
+        Some("")
     );
     let mut doc = winc_editor::Document::from_text(DocumentId(99), &"界".repeat(30_000));
     doc.selection = winc_core::Selection::new(0, 30_000);
     app.editor.documents.push(doc);
     app.editor.active = Some(app.editor.documents.len() - 1);
-    assert!(
+    assert_eq!(
         app.plugin_command_context()
-            .value(ContextVariable::SelectionText)
-            .is_none()
+            .value(ContextVariable::SelectionText),
+        Some("界".repeat(30_000))
     );
 }
 
@@ -315,4 +316,47 @@ fn secret_values_stay_out_of_launch_arguments() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.stdout, format!("{secret}rest").into_bytes());
     }
+}
+
+#[test]
+fn plugin_idea_path_macros_use_root_relative_paths_and_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = winc_config::files::canonicalize(dir.path()).unwrap();
+    let source = root.join("src");
+    let file = source.join("main.rs");
+    winc_backend::fs::create_dir_all(&source).unwrap();
+    winc_backend::fs::write(&file, b"fn main() {}").unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("outside.txt");
+    winc_backend::fs::write(&outside, b"x").unwrap();
+
+    let mut editor = winc_editor::Editor::default();
+    editor.workspace = Some(winc_editor::Workspace::open(&root).unwrap());
+    editor.open(&file);
+    let app = App::for_test(editor, Config::default());
+    let context = app.plugin_command_context_at(PluginTarget::File(&file));
+    assert_eq!(
+        context.value(ContextVariable::FilePathRelativeToProjectRoot),
+        native_path(Path::new("src/main.rs"))
+    );
+    assert_eq!(
+        context.value(ContextVariable::FileDirRelativeToProjectRoot),
+        native_path(Path::new("src"))
+    );
+    assert_eq!(context.value(ContextVariable::FileExtension).as_deref(), Some("rs"));
+    assert_eq!(
+        context.value(ContextVariable::ProjectName),
+        root.file_name().and_then(|name| name.to_str()).map(str::to_owned)
+    );
+
+    let context = app.plugin_command_context_at(PluginTarget::File(&outside));
+    assert_eq!(
+        context.value(ContextVariable::FilePathRelativeToProjectRoot),
+        native_path(&outside)
+    );
+    assert_eq!(
+        context.value(ContextVariable::FileDirRelativeToProjectRoot),
+        native_path(outside_dir.path())
+    );
+    assert_eq!(context.value(ContextVariable::FileExtension).as_deref(), Some("txt"));
 }

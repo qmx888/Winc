@@ -74,7 +74,7 @@ impl Scope<'_> {
                     Some(input) => input.is_secret(),
                     None => return Err(mark(Reason::UnknownInput(key.to_owned()))),
                 },
-                Reference::Context(_) => false,
+                Reference::Context(_) | Reference::Prompt => false,
                 Reference::Nearest(name) => {
                     if !valid_marker(name) {
                         return Err(mark(Reason::BadNearest(name.to_owned())));
@@ -137,7 +137,7 @@ impl Scope<'_> {
                 Reference::Unknown(_) => {
                     return Err(mark(Reason::UnknownVariable(written(reference))));
                 }
-                Reference::Input(_) | Reference::Context(_) | Reference::Nearest(_) => {
+                Reference::Input(_) | Reference::Context(_) | Reference::Nearest(_) | Reference::Prompt => {
                     let name = written(reference);
                     return Err(mark(match kind {
                         ToolKind::Formatter => Reason::ToolVariable(name),

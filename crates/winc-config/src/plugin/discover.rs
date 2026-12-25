@@ -298,7 +298,7 @@ fn check_variables(raw: &Json, scope: &Scope<'_>) -> Result<(), Issue> {
                     | ContextVariable::HostOs
                     | ContextVariable::HostArch
             ),
-            Some(Reference::Input(_) | Reference::Nearest(_)) => false,
+            Some(Reference::Input(_) | Reference::Nearest(_) | Reference::Prompt) => false,
             Some(Reference::Unknown(_)) | None => true,
         };
         if let Some(reference) = reference.1.filter(|_| !allowed) {

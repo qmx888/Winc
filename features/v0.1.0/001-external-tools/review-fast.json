@@ -1,0 +1,112 @@
+{
+  "verdict": "ESCALATE",
+  "mode": "semantic",
+  "base": "master",
+  "changedFiles": [
+    ".codegraph/.gitignore",
+    ".gitignore",
+    "AGENTS.md",
+    "crates/winc-app/src/app/external_tools.rs",
+    "crates/winc-app/src/app/plugins.rs",
+    "crates/winc-app/src/app/plugins/confirm.rs",
+    "crates/winc-app/src/app/plugins/contributions.rs",
+    "crates/winc-app/src/app/plugins/contributions/tests.rs",
+    "crates/winc-app/src/app/plugins/inputs.rs",
+    "crates/winc-app/src/app/plugins/inputs/preview.rs",
+    "crates/winc-app/src/app/plugins/inputs/validate.rs",
+    "crates/winc-app/src/app/plugins/interface.rs",
+    "crates/winc-app/src/app/plugins/shortcuts.rs",
+    "crates/winc-app/src/app/terminal/run/plugin.rs",
+    "crates/winc-app/src/app/terminal/run/plugin/tests.rs",
+    "crates/winc-app/src/app/terminal/run/plugin/variables.rs",
+    "crates/winc-app/tests/external_tools.rs",
+    "crates/winc-config/src/external.rs",
+    "crates/winc-config/src/external/tests.rs",
+    "crates/winc-config/src/lib.rs",
+    "crates/winc-config/src/plugin.rs",
+    "crates/winc-config/src/plugin/command.rs",
+    "crates/winc-config/src/plugin/discover.rs",
+    "crates/winc-config/src/plugin/inputs.rs",
+    "crates/winc-config/src/plugin/interface.rs",
+    "crates/winc-config/src/plugin/scope.rs",
+    "crates/winc-config/src/plugin/snippets.rs",
+    "crates/winc-config/src/plugin/tests.rs",
+    "crates/winc-config/src/plugin/variables.rs",
+    "crates/winc-i18n/locales/en-US/tools.ftl",
+    "crates/winc-i18n/locales/zh-CN/tools.ftl",
+    "crates/winc-i18n/src/catalog.rs",
+    "features/constitution.md",
+    "features/v0.1.0/001-external-tools/design.md",
+    "features/v0.1.0/001-external-tools/discovery.md",
+    "features/v0.1.0/001-external-tools/e2e-checklist.md",
+    "features/v0.1.0/001-external-tools/gate-config.json",
+    "features/v0.1.0/001-external-tools/implementation-notes.md",
+    "features/v0.1.0/001-external-tools/rules-policy.json",
+    "features/v0.1.0/001-external-tools/spec.md",
+    "features/v0.1.0/001-external-tools/tasks.json",
+    "features/v0.1.0/001-external-tools/tasks.md",
+    "features/v0.1.0/001-external-tools/test-cases.md",
+    "features/v0.1.0/001-external-tools/verification.json",
+    "features/v0.1.0/001-external-tools/verification.md",
+    "features/v0.1.0/release-contract.md",
+    "scripts/test.sh"
+  ],
+  "directGlobs": [
+    "features/**",
+    "docs/**",
+    "*.md",
+    "**/*.md"
+  ],
+  "forceLlm": false,
+  "escalations": [
+    "non-document change requires semantic review: .codegraph/.gitignore, .gitignore, crates/winc-app/src/app/external_tools.rs, crates/winc-app/src/app/plugins.rs, crates/winc-app/src/app/plugins/confirm.rs, crates/winc-app/src/app/plugins/contributions.rs, crates/winc-app/src/app/plugins/contributions/tests.rs, crates/winc-app/src/app/plugins/inputs.rs ..."
+  ],
+  "checks": [
+    {
+      "id": "config",
+      "status": "ok",
+      "detail": "gate-config parsed"
+    },
+    {
+      "id": "perf-contract",
+      "status": "ok",
+      "detail": "perf contract declared"
+    },
+    {
+      "id": "scope",
+      "status": "ok",
+      "detail": "47 changed file(s) in project root"
+    },
+    {
+      "id": "secret-scan",
+      "status": "ok",
+      "detail": "no secret-like added lines"
+    },
+    {
+      "id": "debug-residue",
+      "status": "ok",
+      "detail": "no debug residue"
+    },
+    {
+      "id": "arch",
+      "status": "ok",
+      "detail": "arch guard passed (47 changed files: 24 tracked, 23 untracked)"
+    },
+    {
+      "id": "test-presence",
+      "status": "ok",
+      "detail": "changed source files paired with changed tests"
+    },
+    {
+      "id": "docs-sync",
+      "status": "ok",
+      "detail": "design/verification/implementation notes changed"
+    },
+    {
+      "id": "placeholders",
+      "status": "ok",
+      "detail": "changed and generated documents carry no template placeholders"
+    }
+  ],
+  "findings": []
+}

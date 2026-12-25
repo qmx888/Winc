@@ -85,17 +85,32 @@ pub(super) fn resolve<'a, 'b>(
     }
     if let Some(cwd) = &run.cwd {
         let invalid = |tail: &str| Unresolved::Cwd(tail.to_owned());
-        let (anchor, tail) = if let Some(tail) = cwd.strip_prefix("${file:dir}") {
-            let anchor = file_dir.ok_or_else(|| missing("${file:dir}"))?;
+        let anchor_kind = |reference: Reference<'_>| {
+            matches!(
+                reference,
+                Reference::Context(
+                    ContextVariable::FileDir
+                        | ContextVariable::ProjectRoot
+                        | ContextVariable::PluginDir
+                ) | Reference::Input(_)
+                    | Reference::Nearest(_)
+            )
+        };
+        let (anchor, tail) = if let Some((before, Some((reference, name)))) =
+            named_references(cwd).next()
+            && before.is_empty()
+            && anchor_kind(reference)
+        {
+            let anchor = match reference {
+                Reference::Context(ContextVariable::FileDir) => file_dir,
+                Reference::Context(ContextVariable::ProjectRoot) => root,
+                Reference::Context(ContextVariable::PluginDir) => plugin_dir,
+                Reference::Input(_) | Reference::Nearest(_) => folder(reference),
+                _ => None,
+            }
+            .ok_or_else(|| missing(name))?;
+            let tail = &cwd[name.len()..];
             (anchor, anchored_tail(tail).ok_or_else(|| invalid(cwd))?)
-        } else if let Some(tail) = cwd.strip_prefix("${project:root}") {
-            let anchor = root.ok_or_else(|| missing("${project:root}"))?;
-            (anchor, anchored_tail(tail).ok_or_else(|| invalid(cwd))?)
-        } else if let Some(tail) = cwd.strip_prefix("${plugin:dir}") {
-            let anchor = plugin_dir.ok_or_else(|| missing("${plugin:dir}"))?;
-            (anchor, anchored_tail(tail).ok_or_else(|| invalid(cwd))?)
-        } else if let Some((folder, tail)) = cwd_anchor(cwd, &mut folder) {
-            (folder, anchored_tail(tail).ok_or_else(|| invalid(cwd))?)
         } else {
             (base, cwd.as_str())
         };
@@ -117,7 +132,14 @@ fn named_references(text: &str) -> impl Iterator<Item = (&str, Option<(Reference
         offset += before.len();
         let reference = reference.map(|reference| {
             let rest = &text[offset..];
-            let name = &rest[..rest.find('}').map_or(rest.len(), |end| end + 1)];
+            let end = if rest.starts_with("${") {
+                rest.find('}').map_or(rest.len(), |end| end + 1)
+            } else if rest.starts_with('$') {
+                rest[1..].find('$').map_or(rest.len(), |end| end + 2)
+            } else {
+                rest.len()
+            };
+            let name = &rest[..end];
             offset += name.len();
             (reference, name)
         });
@@ -141,19 +163,6 @@ fn substitute_named(
     Ok(output)
 }
 
-/// 返回以输入或 `${file:nearest:<name>}` 开头的工作目录所指的目录和其后的部分。
-fn cwd_anchor<'a, 'b>(
-    cwd: &'b str,
-    folder: &mut impl FnMut(Reference<'_>) -> Option<&'a Path>,
-) -> Option<(&'a Path, &'b str)> {
-    let (before, reference) = winc_config::plugin::references(cwd).next()?;
-    let reference = reference.filter(|_| before.is_empty())?;
-    if !matches!(reference, Reference::Input(_) | Reference::Nearest(_)) {
-        return None;
-    }
-    let tail = &cwd[cwd.find('}')? + 1..];
-    Some((folder(reference)?, tail))
-}
 
 fn anchored_tail(tail: &str) -> Option<&str> {
     if tail.is_empty() {

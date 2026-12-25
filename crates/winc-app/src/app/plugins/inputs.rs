@@ -235,6 +235,31 @@ impl App {
             base_dir.as_deref(),
             |spec| input_default(spec, &command.values, &context),
         );
+        let prompt_count = command
+            .command
+            .fields()
+            .flat_map(plugin::references)
+            .filter(|(_, reference)| matches!(reference, Some(plugin::Reference::Prompt)))
+            .count();
+        for index in 0..prompt_count {
+            let spec = Input {
+                key: format!("prompt:{index}"),
+                title: t!("settings-tools-prompt-title", index = index + 1),
+                description: String::new(),
+                kind: InputType::Text,
+                default: None,
+                required: false,
+                remember: false,
+                placeholder: String::new(),
+                constraints: Default::default(),
+                options: Vec::new(),
+                option_labels: Vec::new(),
+                extensions: Vec::new(),
+                flag: None,
+                discover: None,
+            };
+            fields.push(input_field(&spec, None, base_dir.as_deref(), None));
+        }
         for field in &mut fields {
             if let Some(item) = overrides.get(&field.spec.key) {
                 field.set_value(&item.json);

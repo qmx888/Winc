@@ -34,7 +34,7 @@ impl SnippetFile {
 }
 
 /// 插件声明的快捷键。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Keybinding {
     /// 按键或组合键。
     pub key: String,
@@ -49,7 +49,7 @@ pub struct Keybinding {
 }
 
 /// 插件快捷键执行的操作。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KeybindingTarget {
     /// 编辑器命令或插件命令标识。
     Command(String),

@@ -9,12 +9,18 @@ pub use shell::{ShellSpot, shell_forbidden, shell_spots, shell_words};
 pub enum ContextVariable {
     /// 文件的绝对路径。
     FilePath,
+    /// 相对于项目根目录的文件路径；文件在项目根外时为绝对路径。
+    FilePathRelativeToProjectRoot,
     /// 文件所在目录。
     FileDir,
+    /// 相对于项目根目录的文件所在目录；目录在项目根外时为绝对路径。
+    FileDirRelativeToProjectRoot,
     /// 文件名。
     FileName,
     /// 去掉最后一个扩展名的文件名。
     FileStem,
+    /// 文件扩展名，不含点；没有扩展名时为空字符串。
+    FileExtension,
     /// 主光标的行号，从一开始。
     FileLine,
     /// 主光标的列号，从一开始，按行首起的 Unicode 标量值计。
@@ -25,6 +31,8 @@ pub enum ContextVariable {
     FilesNames,
     /// 当前项目的根目录。
     ProjectRoot,
+    /// 当前项目的名称，即项目根目录的文件名。
+    ProjectName,
     /// 当前编辑器的主选区文本。
     SelectionText,
     /// 主选区起点的行号，从一开始。没有选中文本时是光标所在的行。
@@ -87,6 +95,8 @@ pub enum Reference<'a> {
     Input(&'a str),
     /// 当前文件或项目的值。
     Context(ContextVariable),
+    /// 运行时输入对话框中的一个字段。
+    Prompt,
     /// 当前文件的上级目录中，最近一个含有该名称的目录。
     Nearest(&'a str),
     /// 插件变量的名称无法识别。
@@ -94,68 +104,182 @@ pub enum Reference<'a> {
 }
 
 /// 按出现顺序返回插件变量，并保留变量之前的原文。
-pub fn references(mut text: &str) -> impl Iterator<Item = (&str, Option<Reference<'_>>)> {
+/// 按出现顺序返回插件变量，并保留变量之前的原文。
+///
+/// 同时识别插件自身的 `${...}` 写法与 IDEA 风格的 `$Macro$` 写法；未知的 IDEA 宏原样保留。
+pub fn references(text: &str) -> impl Iterator<Item = (&str, Option<Reference<'_>>)> {
+    let mut segment = 0usize;
+    let mut scan = 0usize;
     std::iter::from_fn(move || {
-        if text.is_empty() {
-            return None;
+        if scan >= text.len() {
+            if segment >= text.len() {
+                return None;
+            }
+            let before = &text[segment..];
+            segment = text.len();
+            return Some((before, None));
         }
-        for (start, _) in text.match_indices("${") {
-            let Some((name, tail)) = text[start + 2..].split_once('}') else {
-                break;
-            };
-            let variable = match name {
-                "file:path" => ContextVariable::FilePath,
-                "file:dir" => ContextVariable::FileDir,
-                "file:name" => ContextVariable::FileName,
-                "file:stem" => ContextVariable::FileStem,
-                "file:line" => ContextVariable::FileLine,
-                "file:column" => ContextVariable::FileColumn,
-                "files:paths" => ContextVariable::FilesPaths,
-                "files:names" => ContextVariable::FilesNames,
-                "project:root" => ContextVariable::ProjectRoot,
-                "selection:text" => ContextVariable::SelectionText,
-                "selection:startLine" => ContextVariable::SelectionStartLine,
-                "selection:startColumn" => ContextVariable::SelectionStartColumn,
-                "selection:endLine" => ContextVariable::SelectionEndLine,
-                "selection:endColumn" => ContextVariable::SelectionEndColumn,
-                "host:os" => ContextVariable::HostOs,
-                "host:arch" => ContextVariable::HostArch,
-                "plugin:dir" => ContextVariable::PluginDir,
-                "git:repository" => ContextVariable::GitRepository,
-                "git:commit" => ContextVariable::GitCommit,
-                "git:branch" => ContextVariable::GitBranch,
-                "git:tag" => ContextVariable::GitTag,
-                "git:stash" => ContextVariable::GitStash,
-                _ => {
-                    let reference = if let Some(key) = name.strip_prefix("setting:") {
-                        Reference::Setting(key)
-                    } else if let Some(marker) = name.strip_prefix("file:nearest:") {
-                        Reference::Nearest(marker)
-                    } else if let Some(key) = name.strip_prefix("input:") {
-                        Reference::Input(key)
-                    } else if name.starts_with("file:")
-                        || name.starts_with("files:")
-                        || name.starts_with("project:")
-                        || name.starts_with("selection:")
-                        || name.starts_with("host:")
-                        || name.starts_with("plugin:")
-                        || name.starts_with("git:")
-                    {
-                        Reference::Unknown(name)
+        loop {
+            let rest = &text[scan..];
+            let brace = rest.find("${").map(|index| scan + index);
+            let idea = next_idea_macro(rest)
+                .map(|(start, end, reference)| (scan + start, scan + end, reference));
+            let next = match (brace, idea) {
+                (None, None) => {
+                    let before = &text[segment..];
+                    segment = text.len();
+                    scan = text.len();
+                    return Some((before, None));
+                }
+                (Some(brace), None) => Next::Brace(brace),
+                (None, Some(idea)) => Next::Idea(idea.0, idea.1, idea.2),
+                (Some(brace), Some(idea)) => {
+                    if brace <= idea.0 {
+                        Next::Brace(brace)
                     } else {
-                        continue;
-                    };
-                    let before = &text[..start];
-                    text = tail;
-                    return Some((before, Some(reference)));
+                        Next::Idea(idea.0, idea.1, idea.2)
+                    }
                 }
             };
-            let before = &text[..start];
-            text = tail;
-            return Some((before, Some(Reference::Context(variable))));
+            match next {
+                Next::Brace(start) => {
+                    let Some(close) = text[start + 2..].find('}') else {
+                        let before = &text[segment..];
+                        segment = text.len();
+                        scan = text.len();
+                        return Some((before, None));
+                    };
+                    let end = start + 2 + close + 1;
+                    let name = &text[start + 2..end - 1];
+                    let Some(reference) = brace_reference(name) else {
+                        scan = end;
+                        continue;
+                    };
+                    let before = &text[segment..start];
+                    segment = end;
+                    scan = end;
+                    return Some((before, Some(reference)));
+                }
+                Next::Idea(start, end, reference) => {
+                    if let Some(reference) = reference {
+                        let before = &text[segment..start];
+                        segment = end;
+                        scan = end;
+                        return Some((before, Some(reference)));
+                    }
+                    scan = end;
+                }
+            }
         }
-        Some((std::mem::take(&mut text), None))
     })
+}
+
+enum Next {
+    Brace(usize),
+    Idea(usize, usize, Option<Reference<'static>>),
+}
+
+fn next_idea_macro(text: &str) -> Option<(usize, usize, Option<Reference<'static>>)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'$' {
+            let start = index;
+            let mut end = index + 1;
+            if end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+                end += 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'$' {
+                    let name = &text[start + 1..end];
+                    return Some((start, end + 1, idea_reference(name)));
+                }
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn idea_reference(name: &str) -> Option<Reference<'static>> {
+    let variable = match name {
+        "FilePath" => ContextVariable::FilePath,
+        "FilePathRelativeToProjectRoot" => ContextVariable::FilePathRelativeToProjectRoot,
+        "FileDir" => ContextVariable::FileDir,
+        "FileDirRelativeToProjectRoot" => ContextVariable::FileDirRelativeToProjectRoot,
+        "FileName" => ContextVariable::FileName,
+        "FileNameWithoutExtension" => ContextVariable::FileStem,
+        "FileExtension" => ContextVariable::FileExtension,
+        "LineNumber" => ContextVariable::FileLine,
+        "ColumnNumber" => ContextVariable::FileColumn,
+        "SelectionStartLineNumber" => ContextVariable::SelectionStartLine,
+        "SelectionEndLineNumber" => ContextVariable::SelectionEndLine,
+        "SelectionStartColumn" => ContextVariable::SelectionStartColumn,
+        "SelectionEndColumn" => ContextVariable::SelectionEndColumn,
+        "SelectedText" => ContextVariable::SelectionText,
+        "ProjectFileDir" => ContextVariable::ProjectRoot,
+        "ProjectName" => ContextVariable::ProjectName,
+        "Prompt" => return Some(Reference::Prompt),
+        _ => return None,
+    };
+    Some(Reference::Context(variable))
+}
+
+fn brace_reference(name: &str) -> Option<Reference<'_>> {
+    let variable = match name {
+        "file:path" => ContextVariable::FilePath,
+        "file:pathRelativeToProjectRoot" => ContextVariable::FilePathRelativeToProjectRoot,
+        "file:dir" => ContextVariable::FileDir,
+        "file:dirRelativeToProjectRoot" => ContextVariable::FileDirRelativeToProjectRoot,
+        "file:name" => ContextVariable::FileName,
+        "file:stem" => ContextVariable::FileStem,
+        "file:extension" => ContextVariable::FileExtension,
+        "file:line" => ContextVariable::FileLine,
+        "file:column" => ContextVariable::FileColumn,
+        "files:paths" => ContextVariable::FilesPaths,
+        "files:names" => ContextVariable::FilesNames,
+        "project:root" => ContextVariable::ProjectRoot,
+        "project:name" => ContextVariable::ProjectName,
+        "selection:text" => ContextVariable::SelectionText,
+        "selection:startLine" => ContextVariable::SelectionStartLine,
+        "selection:startColumn" => ContextVariable::SelectionStartColumn,
+        "selection:endLine" => ContextVariable::SelectionEndLine,
+        "selection:endColumn" => ContextVariable::SelectionEndColumn,
+        "host:os" => ContextVariable::HostOs,
+        "host:arch" => ContextVariable::HostArch,
+        "plugin:dir" => ContextVariable::PluginDir,
+        "git:repository" => ContextVariable::GitRepository,
+        "git:commit" => ContextVariable::GitCommit,
+        "git:branch" => ContextVariable::GitBranch,
+        "git:tag" => ContextVariable::GitTag,
+        "git:stash" => ContextVariable::GitStash,
+        _ => {
+            if let Some(key) = name.strip_prefix("setting:") {
+                return Some(Reference::Setting(key));
+            }
+            if let Some(marker) = name.strip_prefix("file:nearest:") {
+                return Some(Reference::Nearest(marker));
+            }
+            if let Some(key) = name.strip_prefix("input:") {
+                return Some(Reference::Input(key));
+            }
+            if name.starts_with("file:")
+                || name.starts_with("files:")
+                || name.starts_with("project:")
+                || name.starts_with("selection:")
+                || name.starts_with("host:")
+                || name.starts_with("plugin:")
+                || name.starts_with("git:")
+            {
+                return Some(Reference::Unknown(name));
+            }
+            return None;
+        }
+    };
+    Some(Reference::Context(variable))
 }
 
 /// 命令行中引用插件内文件的写法，后接文件在插件目录内的相对路径。
@@ -221,7 +345,12 @@ pub fn substitute(
 pub fn whole_reference(text: &str) -> Option<Reference<'_>> {
     let mut found = references(text);
     match (found.next(), found.next()) {
-        (Some(("", Some(reference))), None) if text == written(reference) => Some(reference),
+        (Some(("", Some(reference))), None)
+            if text == written(reference)
+                || idea_written(reference).as_deref() == Some(text) =>
+        {
+            Some(reference)
+        }
         _ => None,
     }
 }
@@ -239,6 +368,45 @@ pub fn written(reference: Reference<'_>) -> String {
         Reference::Context(variable) => format!("${{{}}}", variable_name(variable)),
         Reference::Nearest(name) => format!("${{file:nearest:{name}}}"),
         Reference::Unknown(name) => format!("${{{name}}}"),
+        Reference::Prompt => "$Prompt$".to_owned(),
+    }
+}
+
+/// 返回引用对应的 IDEA 宏写法；没有对应宏时为 `None`。
+pub fn idea_written(reference: Reference<'_>) -> Option<String> {
+    match reference {
+        Reference::Context(ContextVariable::FilePath) => Some("$FilePath$".to_owned()),
+        Reference::Context(ContextVariable::FilePathRelativeToProjectRoot) => {
+            Some("$FilePathRelativeToProjectRoot$".to_owned())
+        }
+        Reference::Context(ContextVariable::FileDir) => Some("$FileDir$".to_owned()),
+        Reference::Context(ContextVariable::FileDirRelativeToProjectRoot) => {
+            Some("$FileDirRelativeToProjectRoot$".to_owned())
+        }
+        Reference::Context(ContextVariable::FileName) => Some("$FileName$".to_owned()),
+        Reference::Context(ContextVariable::FileStem) => {
+            Some("$FileNameWithoutExtension$".to_owned())
+        }
+        Reference::Context(ContextVariable::FileExtension) => Some("$FileExtension$".to_owned()),
+        Reference::Context(ContextVariable::FileLine) => Some("$LineNumber$".to_owned()),
+        Reference::Context(ContextVariable::FileColumn) => Some("$ColumnNumber$".to_owned()),
+        Reference::Context(ContextVariable::SelectionStartLine) => {
+            Some("$SelectionStartLineNumber$".to_owned())
+        }
+        Reference::Context(ContextVariable::SelectionEndLine) => {
+            Some("$SelectionEndLineNumber$".to_owned())
+        }
+        Reference::Context(ContextVariable::SelectionStartColumn) => {
+            Some("$SelectionStartColumn$".to_owned())
+        }
+        Reference::Context(ContextVariable::SelectionEndColumn) => {
+            Some("$SelectionEndColumn$".to_owned())
+        }
+        Reference::Context(ContextVariable::SelectionText) => Some("$SelectedText$".to_owned()),
+        Reference::Context(ContextVariable::ProjectRoot) => Some("$ProjectFileDir$".to_owned()),
+        Reference::Context(ContextVariable::ProjectName) => Some("$ProjectName$".to_owned()),
+        Reference::Prompt => Some("$Prompt$".to_owned()),
+        _ => None,
     }
 }
 
@@ -246,14 +414,18 @@ pub fn written(reference: Reference<'_>) -> String {
 pub(super) fn variable_name(variable: ContextVariable) -> &'static str {
     match variable {
         ContextVariable::FilePath => "file:path",
+        ContextVariable::FilePathRelativeToProjectRoot => "file:pathRelativeToProjectRoot",
         ContextVariable::FileDir => "file:dir",
+        ContextVariable::FileDirRelativeToProjectRoot => "file:dirRelativeToProjectRoot",
         ContextVariable::FileName => "file:name",
         ContextVariable::FileStem => "file:stem",
+        ContextVariable::FileExtension => "file:extension",
         ContextVariable::FileLine => "file:line",
         ContextVariable::FileColumn => "file:column",
         ContextVariable::FilesPaths => "files:paths",
         ContextVariable::FilesNames => "files:names",
         ContextVariable::ProjectRoot => "project:root",
+        ContextVariable::ProjectName => "project:name",
         ContextVariable::SelectionText => "selection:text",
         ContextVariable::SelectionStartLine => "selection:startLine",
         ContextVariable::SelectionStartColumn => "selection:startColumn",

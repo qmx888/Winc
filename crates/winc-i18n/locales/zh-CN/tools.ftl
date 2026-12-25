@@ -1,0 +1,15 @@
+external-tool-confirm = 运行项目工具“{ $name }”？
+settings-page-tools = 工具
+settings-tools-title = 外部工具
+settings-tools-empty = 尚未配置外部工具。
+settings-tools-global = 全局
+settings-tools-project = 项目
+settings-tools-new = 新建
+settings-tools-edit = 编辑
+settings-tools-copy = 复制
+settings-tools-delete = 删除
+settings-tools-disable = 禁用
+settings-tools-test = 测试运行
+settings-tools-open-config = 打开配置
+settings-tools-variables = 变量
+settings-tools-prompt-title = 输入 { $index }

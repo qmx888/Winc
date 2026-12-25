@@ -1,0 +1,15 @@
+external-tool-confirm = Run project tool "{ $name }"?
+settings-page-tools = Tools
+settings-tools-title = External Tools
+settings-tools-empty = No external tools configured.
+settings-tools-global = Global
+settings-tools-project = Project
+settings-tools-new = New
+settings-tools-edit = Edit
+settings-tools-copy = Copy
+settings-tools-delete = Delete
+settings-tools-disable = Disable
+settings-tools-test = Test Run
+settings-tools-open-config = Open Configuration
+settings-tools-variables = Variables
+settings-tools-prompt-title = Prompt { $index }

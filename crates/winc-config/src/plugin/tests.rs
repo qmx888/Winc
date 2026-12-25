@@ -707,3 +707,53 @@ fn incompatible_future_manifest_and_code_main_errors() {
     }"#;
     assert!(Plugin::parse(declarative_with_main, "0.2.0").is_err());
 }
+
+#[test]
+fn idea_macros_parse_and_unknown_macros_stay_literal() {
+    let text = "$FilePath$ ${file:name} $Unknown$ $FileExtension$ $Prompt$";
+    let found: Vec<_> = references(text).collect();
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[0], ("", Some(Reference::Context(ContextVariable::FilePath))));
+    assert_eq!(found[1].0, " ");
+    assert_eq!(found[1].1, Some(Reference::Context(ContextVariable::FileName)));
+    assert_eq!(found[2].0, " $Unknown$ ");
+    assert_eq!(found[2].1, Some(Reference::Context(ContextVariable::FileExtension)));
+    assert_eq!(found[3].0, " ");
+    assert_eq!(found[3].1, Some(Reference::Prompt));
+
+
+    let output = substitute("$Unknown$ $FilePath$ $ModuleName$", |reference| match reference {
+        Reference::Context(ContextVariable::FilePath) => Some("/a".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(output, "$Unknown$ /a $ModuleName$");
+}
+
+#[test]
+fn idea_macro_table_maps_to_context_variables() {
+    let cases = [
+        ("$FilePath$", ContextVariable::FilePath),
+        ("$FilePathRelativeToProjectRoot$", ContextVariable::FilePathRelativeToProjectRoot),
+        ("$FileDir$", ContextVariable::FileDir),
+        ("$FileDirRelativeToProjectRoot$", ContextVariable::FileDirRelativeToProjectRoot),
+        ("$FileName$", ContextVariable::FileName),
+        ("$FileNameWithoutExtension$", ContextVariable::FileStem),
+        ("$FileExtension$", ContextVariable::FileExtension),
+        ("$LineNumber$", ContextVariable::FileLine),
+        ("$ColumnNumber$", ContextVariable::FileColumn),
+        ("$SelectionStartLineNumber$", ContextVariable::SelectionStartLine),
+        ("$SelectionEndLineNumber$", ContextVariable::SelectionEndLine),
+        ("$SelectionStartColumn$", ContextVariable::SelectionStartColumn),
+        ("$SelectionEndColumn$", ContextVariable::SelectionEndColumn),
+        ("$SelectedText$", ContextVariable::SelectionText),
+        ("$ProjectFileDir$", ContextVariable::ProjectRoot),
+        ("$ProjectName$", ContextVariable::ProjectName),
+    ];
+    for (macro_text, variable) in cases {
+        let reference = whole_reference(macro_text).unwrap();
+        assert_eq!(reference, Reference::Context(variable), "{macro_text}");
+        assert_eq!(idea_written(reference).as_deref(), Some(macro_text));
+    }
+    assert_eq!(whole_reference("$Prompt$"), Some(Reference::Prompt));
+}

@@ -893,7 +893,13 @@ impl App {
                 }));
             }
             let (mut active, notes, syntax) =
-                Contributions::collect(plugins, &self.config, &self.state, platform);
+                Contributions::collect(
+                    plugins,
+                    &self.config,
+                    &self.state,
+                    platform,
+                    self.editor.root(),
+                );
             syntax::WindowSyntax::apply(
                 &mut plugins.syntax,
                 syntax,

@@ -16,6 +16,9 @@ use super::*;
 use crate::app::debug::Adapter;
 use winc_theme::ThemeEntry;
 
+#[path = "../external_tools.rs"]
+mod external_tools;
+
 /// 各语言的插件工具：适用的系统、工具、来源插件的名称、插件指定的存放程序的目录，以及插件
 /// 需要的程序。
 type ToolTable<T> = BTreeMap<&'static str, Vec<(Platforms, T, Arc<str>, Bins, Requires)>>;
@@ -98,6 +101,8 @@ pub(crate) struct PluginInputGroup {
 pub(crate) struct PluginCommand {
     /// 所属插件标识。
     pub(crate) plugin_id: String,
+    /// 项目外部工具的审批键与内容原文；插件命令为 `None`。
+    pub(crate) project_approval: Option<(PathBuf, String)>,
     /// 命令在插件清单 `commands` 中的序号，不在其中的命令（列出候选值的命令）为 0。
     pub(in crate::app) row: usize,
     /// 命令的完整标识。
@@ -420,6 +425,7 @@ impl CommandFrom<'_> {
                 .then(|| interface::Conditions::of(&command.when, self.plugin, config)),
             save_when,
             plugin_id: self.plugin.id.clone(),
+            project_approval: None,
             id,
             source: Arc::clone(self.source),
             command: command.clone(),
@@ -558,10 +564,17 @@ impl Contributions {
         config: &Config,
         state: &State,
         platform: Option<Platform>,
+        root: Option<&Path>,
     ) -> (Self, Vec<Vec<String>>, SyntaxPlan) {
         let mut out = Self::default();
         let Some(catalog) = &plugins.catalog else {
-            return (out, Vec::new(), SyntaxPlan::default());
+            let problems = external_tools::append(&mut out, platform, root);
+            let notes = if problems.is_empty() {
+                Vec::new()
+            } else {
+                vec![problems]
+            };
+            return (out, notes, SyntaxPlan::default());
         };
         let mut notes = vec![Vec::new(); catalog.plugins.len()];
         let source_plugins = catalog
@@ -928,6 +941,10 @@ impl Contributions {
         for dialog in &out.dialogs {
             dialog.add_patterns(&mut patterns);
         }
+        let problems = external_tools::append(&mut out, platform, root);
+        if !problems.is_empty() {
+            notes.push(problems);
+        }
         out.interface = interface::Interface::collect(
             source_plugins
                 .clone()
@@ -936,6 +953,7 @@ impl Contributions {
             config,
             &mut notes,
             platform,
+            root,
         );
         out.interface.project_files.extend(patterns);
         out.interface.git_hosts = source_plugins
@@ -960,6 +978,7 @@ impl Contributions {
             lookup,
             &mut notes,
             &mut patterns,
+            root,
         );
         out.interface.project_files.extend(patterns);
         (out, notes, syntax)
@@ -1151,7 +1170,11 @@ impl App {
     }
 
     pub(in crate::app) fn plugin_commands(&self) -> &[PluginCommand] {
-        self.contributions().map_or(&[], |active| &active.commands)
+        if let Some(active) = self.contributions() {
+            &active.commands
+        } else {
+            external_tools::global_commands()
+        }
     }
 
     pub(in crate::app) fn plugin_run_available(
@@ -1159,16 +1182,10 @@ impl App {
         queued: &PluginCommand,
         folder: &Path,
     ) -> bool {
-        let Some(active) = self.contributions() else {
-            return false;
-        };
-        active
-            .command_ids
-            .get(&queued.id)
-            .into_iter()
-            .flatten()
-            .any(|&index| {
-                let command = &active.commands[index];
+        self.plugin_commands()
+            .iter()
+            .filter(|command| command.id == queued.id)
+            .any(|command| {
                 // 设置值变化后排队的运行仍使用排队时的值，声明或权限变化时取消。
                 command.command.terminal
                     && command.plugin_id == queued.plugin_id

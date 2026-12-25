@@ -44,6 +44,9 @@ pub(crate) use targets::OwnedPluginTarget;
 pub(in crate::app) use targets::PluginTarget;
 use tree_menu::TreeTargets;
 
+/// 外部工具菜单与按钮在界面条目中使用的伪插件序号。
+const EXTERNAL_PLUGIN: usize = usize::MAX;
+
 /// 每个插件在一个栏上最多提供的按钮数，也是一个栏上同时显示的插件按钮数。
 pub(super) const BAR_BUTTONS: usize = 4;
 
@@ -340,6 +343,7 @@ impl Interface {
         config: &Config,
         notes: &mut [Vec<String>],
         platform: Option<Platform>,
+        root: Option<&std::path::Path>,
     ) -> Self {
         let mut out = Self::default();
         let invalid = |field: &str, entry: usize, target: &KeybindingTarget| {
@@ -434,6 +438,59 @@ impl Interface {
                         row,
                     },
                     svg: installed.assets.icons.get(row).cloned().flatten(),
+                });
+            }
+        }
+        let external = winc_config::external::load_merged_tools(root);
+        for tool in external.tools {
+            for menu in &tool.menus {
+                let Some(target) = Target::resolve(&menu.target, all) else {
+                    continue;
+                };
+                for &location in &menu.locations {
+                    out.menu_locations[location as usize].push(out.menus.len());
+                }
+                add_patterns(&mut out.project_files, &menu.when);
+                out.menu_start.push(menu.position == MenuPosition::Start);
+                out.menus.push(Entry {
+                    plugin: EXTERNAL_PLUGIN,
+                    target,
+                    title: menu.title.clone(),
+                    builtin: None,
+                    when: Conditions::new(&menu.when, true),
+                });
+            }
+            for (row, button) in tool.buttons.iter().enumerate() {
+                let Some(target) = Target::resolve(&button.target, all) else {
+                    continue;
+                };
+                let platforms = target_platforms(&target, all);
+                if !platforms.is_empty()
+                    && !platforms
+                        .iter()
+                        .any(|&each| matches_platform(each, platform))
+                {
+                    continue;
+                }
+                add_patterns(&mut out.project_files, &button.when);
+                out.buttons[button.location as usize].push(BarButton {
+                    entry: Entry {
+                        plugin: EXTERNAL_PLUGIN,
+                        target,
+                        title: Some(button.title.clone()),
+                        builtin: match &button.icon {
+                            Some(ButtonIcon::Builtin(name)) => builtin_icon(name),
+                            _ => None,
+                        },
+                        when: Conditions::new(&button.when, true),
+                    },
+                    row,
+                    key: ButtonKey {
+                        plugin: "winc.external-tools".to_owned(),
+                        target: button.target.id().to_owned(),
+                        row,
+                    },
+                    svg: None,
                 });
             }
         }

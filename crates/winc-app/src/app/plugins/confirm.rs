@@ -28,9 +28,13 @@ impl App {
         target: PluginTarget<'_>,
         inputs: &BTreeMap<String, ResolvedInput>,
     ) -> bool {
-        let Some(message) = command.command.confirm.as_deref() else {
+        let project_unapproved = command
+            .project_approval
+            .as_ref()
+            .is_some_and(|(key, approval)| !self.state.command_approved(key, approval));
+        if command.command.confirm.is_none() && !project_unapproved {
             return self.execute_plugin_command_saving(command, target, inputs);
-        };
+        }
         if self.plugin_confirm_pending() {
             return true;
         }
@@ -45,8 +49,13 @@ impl App {
             root: self.editor.root().map(Path::to_path_buf),
             inputs: inputs.clone(),
         });
+        let message = if let Some(message) = command.command.confirm.as_deref() {
+            message.to_owned()
+        } else {
+            t!("external-tool-confirm", name = command.command.run.name.as_str())
+        };
         let detail = command.command.run.name.as_str();
-        let shown = self.show_alert(message, detail, buttons, None, |index, _| {
+        let shown = self.show_alert(&message, detail, buttons, None, |index, _| {
             Some(UserEvent::PluginCommandConfirmed(index == 0))
         });
         if !shown {
@@ -65,6 +74,12 @@ impl App {
             || !self.plugin_commands().contains(&pending.command)
         {
             return;
+        }
+
+        if let Some((key, approval)) = &pending.command.project_approval {
+            let key = key.clone();
+            let approval = approval.clone();
+            self.update_state(move |state| state.approve_command_only(&key, &approval));
         }
         let target = pending.target.as_target();
         self.execute_plugin_command_saving(&pending.command, target, &pending.inputs);

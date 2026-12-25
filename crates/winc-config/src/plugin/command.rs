@@ -529,7 +529,7 @@ fn absolute_first(path: &str, scope: &Scope<'_>) -> Result<(), Issue> {
             Reference::Nearest(_) => true,
             Reference::Setting(key) => scope.setting(key).is_some_and(Setting::is_path),
             Reference::Input(key) => scope.input(key).is_some_and(Input::is_path),
-            Reference::Unknown(_) => false,
+            Reference::Unknown(_) | Reference::Prompt => false,
         };
         if absolute && !first {
             let written = super::variables::written(reference);

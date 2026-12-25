@@ -72,6 +72,7 @@ fn platform_disjoint_entries_coexist_and_only_overlapping_entries_conflict() {
         &Config::default(),
         &state,
         Some(Platform::Windows),
+        None,
     );
     let format = |platform| active.tool(Task::Format, "rust", Some(platform));
     assert_eq!(
