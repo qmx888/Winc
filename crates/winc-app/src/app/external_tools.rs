@@ -34,12 +34,7 @@ pub(super) fn append(
 ) -> Vec<String> {
     let merged = load_merged_tools(root);
     for (row, tool) in merged.tools.iter().enumerate() {
-        let entry = command_from(
-            tool,
-            row,
-            merged.project_ids.contains(&tool.id),
-            root,
-        );
+        let entry = command_from(tool, row, merged.project_ids.contains(&tool.id), root);
         let id = entry.id.clone();
         let index = out.commands.len();
         out.commands.push(entry);
@@ -125,8 +120,7 @@ fn command_from(
                         | ContextVariable::FileDir
                         | ContextVariable::FilePathRelativeToProjectRoot
                         | ContextVariable::FileDirRelativeToProjectRoot
-                )
-                    | Reference::Nearest(_)
+                ) | Reference::Nearest(_)
             )
         }),
         needs_targets: has(&|reference| {
@@ -149,9 +143,9 @@ fn command_from(
             || context(ContextVariable::FilePathRelativeToProjectRoot)
             || context(ContextVariable::FileDirRelativeToProjectRoot)
             || context(ContextVariable::ProjectName),
-        needs_line: has(&|reference| {
-            matches!(reference, Reference::Context(value) if value.is_position())
-        }),
+        needs_line: has(
+            &|reference| matches!(reference, Reference::Context(value) if value.is_position()),
+        ),
         needs_selection: context(ContextVariable::SelectionText),
         needs_host_os: context(ContextVariable::HostOs),
         needs_host_arch: context(ContextVariable::HostArch),

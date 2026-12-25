@@ -393,11 +393,11 @@ impl Shortcuts {
                     plugin: usize::MAX,
                     when,
                 };
-                let inserted = out
-                    .keys
-                    .entry(keys.0)
-                    .or_default()
-                    .insert(keys, entry, None, &|_| false);
+                let inserted =
+                    out.keys
+                        .entry(keys.0)
+                        .or_default()
+                        .insert(keys, entry, None, &|_| false);
                 if inserted.any {
                     assigned.push((Assigned::Target(id.clone()), keys));
                 }

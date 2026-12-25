@@ -13,6 +13,27 @@ impl App {
 
         self.settings_leave_field();
 
+        if let Setting::ToolField(tool_field) = setting {
+            let text = self
+                .settings
+                .tools
+                .draft
+                .as_ref()
+                .map(|draft| draft.field_text(tool_field))
+                .unwrap_or_default();
+            let mut text_field = TextField::multiline();
+            text_field.set_text(&text);
+            text_field.select_all();
+            self.settings.tools.active_field = tool_field;
+            self.settings.selected = setting;
+            self.settings.editing = Some((setting, text_field));
+            self.settings.editing_original = Some(text);
+            self.settings.error = None;
+            self.set_focus(Focus::Setting);
+            self.reset_blink();
+            self.request_redraw();
+            return;
+        }
         let current = match tool_setting(setting) {
             Some((task, id)) => self.user_command(task, id),
             None if let Setting::LspCommand(id, slot) = setting => self
@@ -119,8 +140,19 @@ impl App {
             return;
         };
         let (setting, text) = (*setting, field.text().trim().to_owned());
+        if let Setting::ToolField(tool_field) = setting {
+            if let Some(draft) = &mut self.settings.tools.draft {
+                draft.set_field(tool_field, &text);
+            }
+            self.settings.tools.active_field = tool_field;
+            self.settings.editing = None;
+            self.settings.editing_original = None;
+            self.settings.error = None;
+            self.set_focus(Focus::Settings);
+            self.request_redraw();
+            return;
+        }
         let value = (!text.is_empty()).then_some(text);
-
         match tool_setting(setting) {
             Some((task, id)) => self.settings_commit_command(task, id, value),
             None if matches!(setting, Setting::PluginValue(..)) => {

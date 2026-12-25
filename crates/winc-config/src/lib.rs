@@ -7,10 +7,10 @@
 mod config;
 mod lsp_command;
 pub use lsp_command::LspCommand;
+pub mod external;
 pub mod files;
 mod font;
 mod json;
-pub mod external;
 pub mod plugin;
 mod problem;
 pub use problem::{ConfigProblem, LspOptionsError};

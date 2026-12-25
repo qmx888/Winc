@@ -86,7 +86,11 @@ impl ExternalTool {
         };
         add(&self.run.approval());
         add(if self.shell { "shell" } else { "direct" });
-        add(if self.terminal { "terminal" } else { "background" });
+        add(if self.terminal {
+            "terminal"
+        } else {
+            "background"
+        });
         let platforms = self
             .platforms
             .iter()
@@ -126,6 +130,12 @@ pub fn approval_key(root: &Path, id: &str) -> PathBuf {
 /// 读取全局外部工具配置，返回可用工具与遇到的问题。
 ///
 /// 文件不存在时返回空列表；单个工具无效时跳过该项，其余工具仍可用。
+/// 读取全局外部工具配置的完整结果（含禁用项与问题）。
+pub fn load_global_tools_loaded() -> LoadedTools {
+    load_tools_file(global_tools_path().as_deref())
+}
+
+/// 读取全局外部工具配置，返回可用工具与遇到的问题。
 pub fn load_global_tools() -> (Vec<ExternalTool>, Vec<ConfigProblem>) {
     let loaded = load_tools_file(global_tools_path().as_deref());
     (loaded.tools, loaded.problems)
@@ -201,6 +211,310 @@ fn load_tools_file(path: Option<&Path>) -> LoadedTools {
     }
 }
 
+/// 把工具与禁用标识写回 `path`，使用原子写入；校验失败或写入失败时不改原文件。
+///
+/// # Errors
+///
+/// 工具标识或命令为空、标识重复，或写入文件失败时返回错误说明。
+pub fn write_tools(path: &Path, tools: &[ExternalTool], disabled: &[String]) -> Result<(), String> {
+    validate_tools(tools, disabled)?;
+    let text = format!("{}\n", tools_json(tools, disabled).write(0));
+    crate::files::write_atomic(path, &text)
+        .map_err(|error| format!("无法写入外部工具配置：{error}"))
+}
+
+/// 把工具与禁用标识写回全局 `tools.json`。
+///
+/// # Errors
+///
+/// 无法确定全局配置目录，或校验/写入失败时返回错误说明。
+pub fn save_global_tools(tools: &[ExternalTool], disabled: &[String]) -> Result<(), String> {
+    let path = global_tools_path().ok_or_else(|| "无法确定全局配置目录".to_owned())?;
+    write_tools(&path, tools, disabled)
+}
+
+/// 把工具与禁用标识写回项目 `.winc/tools.json`。
+///
+/// # Errors
+///
+/// 校验或写入失败时返回错误说明。
+pub fn save_project_tools(
+    root: &Path,
+    tools: &[ExternalTool],
+    disabled: &[String],
+) -> Result<(), String> {
+    write_tools(&project_tools_path(root), tools, disabled)
+}
+
+fn validate_tools(tools: &[ExternalTool], disabled: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for tool in tools {
+        if tool.id.trim().is_empty() {
+            return Err("工具标识不能为空".to_owned());
+        }
+        if tool.run.command.trim().is_empty() {
+            return Err(format!("工具 {} 的命令不能为空", tool.id));
+        }
+        if !seen.insert(tool.id.as_str()) {
+            return Err(format!("工具标识 {} 重复", tool.id));
+        }
+    }
+    for id in disabled {
+        if id.trim().is_empty() {
+            return Err("禁用的工具标识不能为空".to_owned());
+        }
+        if !seen.insert(id.as_str()) {
+            return Err(format!("工具标识 {} 重复", id));
+        }
+    }
+    Ok(())
+}
+
+fn tools_json(tools: &[ExternalTool], disabled: &[String]) -> Json {
+    let mut entries: Vec<Json> = tools.iter().map(tool_json).collect();
+    entries.extend(disabled.iter().map(|id| {
+        Json::object([
+            ("id", Json::String(id.clone())),
+            ("disabled", Json::Bool(true)),
+        ])
+    }));
+    Json::object([("tools", Json::Array(entries))])
+}
+
+fn tool_json(tool: &ExternalTool) -> Json {
+    let mut items: Vec<(String, Json)> = Vec::new();
+    let mut add = |key: &str, value: Json| items.push((key.to_owned(), value));
+    add("id", Json::String(tool.id.clone()));
+    add("name", Json::String(tool.name.clone()));
+    add("command", Json::String(tool.run.command.clone()));
+    add(
+        "args",
+        Json::Array(
+            tool.run
+                .args
+                .iter()
+                .map(|arg| Json::String(arg.clone()))
+                .collect(),
+        ),
+    );
+    if let Some(cwd) = &tool.run.cwd {
+        add("cwd", Json::String(cwd.clone()));
+    }
+    if !tool.run.env.is_empty() {
+        let env = tool
+            .run
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), Json::String(value.clone())))
+            .collect();
+        add("env", Json::Object(env));
+    }
+    add("shell", Json::Bool(tool.shell));
+    add("terminal", Json::Bool(tool.terminal));
+    add("platforms", platforms_json(tool.platforms));
+    add(
+        "stdin",
+        Json::String(
+            match tool.stdin {
+                CommandStdin::None => "none",
+                CommandStdin::Selection => "selection",
+                CommandStdin::Document => "document",
+            }
+            .to_owned(),
+        ),
+    );
+    add("output", output_json(&tool.output));
+    add(
+        "save",
+        Json::String(
+            match tool.save {
+                CommandSave::None => "none",
+                CommandSave::File => "file",
+                CommandSave::All => "all",
+            }
+            .to_owned(),
+        ),
+    );
+    if let Some(confirm) = &tool.confirm {
+        add("confirm", Json::String(confirm.clone()));
+    }
+    if let Some(when) = when_json(&tool.when) {
+        add("when", when);
+    }
+    if !tool.menus.is_empty() {
+        add(
+            "menus",
+            Json::Array(tool.menus.iter().map(menu_json).collect()),
+        );
+    }
+    if !tool.keybindings.is_empty() {
+        add(
+            "keybindings",
+            Json::Array(tool.keybindings.iter().map(keybinding_json).collect()),
+        );
+    }
+    if !tool.buttons.is_empty() {
+        add(
+            "buttons",
+            Json::Array(tool.buttons.iter().map(button_json).collect()),
+        );
+    }
+    Json::object(items)
+}
+
+fn platforms_json(platforms: Platforms) -> Json {
+    Json::Array(
+        platforms
+            .iter()
+            .map(|platform| Json::String(platform.key().to_owned()))
+            .collect(),
+    )
+}
+
+fn output_json(output: &CommandOutput) -> Json {
+    match output {
+        CommandOutput::Notify => Json::String("notify".to_owned()),
+        CommandOutput::NotifyPlain => Json::String("notifyPlain".to_owned()),
+        CommandOutput::Popup => Json::String("popup".to_owned()),
+        CommandOutput::ReplaceSelection => Json::String("replaceSelection".to_owned()),
+        CommandOutput::ReplaceSelectionAndKeep => {
+            Json::String("replaceSelectionAndKeep".to_owned())
+        }
+        CommandOutput::Insert => Json::String("insert".to_owned()),
+        CommandOutput::ReplaceDocument => Json::String("replaceDocument".to_owned()),
+        CommandOutput::NewDocument { language: None } => Json::String("newDocument".to_owned()),
+        CommandOutput::NewDocument {
+            language: Some(language),
+        } => Json::object([(
+            "newDocument",
+            Json::object([("language", Json::String(language.clone()))]),
+        )]),
+        CommandOutput::Clipboard => Json::String("clipboard".to_owned()),
+        CommandOutput::OpenFolder => Json::String("openFolder".to_owned()),
+        CommandOutput::Open { path } => {
+            Json::object([("open", Json::object([("path", Json::String(path.clone()))]))])
+        }
+    }
+}
+
+fn when_json(when: &When) -> Option<Json> {
+    if when == &When::default() {
+        return None;
+    }
+    let mut map = std::collections::BTreeMap::new();
+    let strings = |values: &Option<Vec<String>>| {
+        values
+            .as_ref()
+            .map(|list| Json::Array(list.iter().cloned().map(Json::String).collect()))
+    };
+    if let Some(value) = strings(&when.languages) {
+        map.insert("languages".to_owned(), value);
+    }
+    if let Some(value) = strings(&when.extensions) {
+        map.insert("extensions".to_owned(), value);
+    }
+    if let Some(value) = strings(&when.file_names) {
+        map.insert("fileNames".to_owned(), value);
+    }
+    if let Some(value) = strings(&when.project_files) {
+        map.insert("projectFiles".to_owned(), value);
+    }
+    if let Some(value) = strings(&when.git_hosts) {
+        map.insert("gitHosts".to_owned(), value);
+    }
+    if let Some(remote) = when.remote {
+        map.insert("remote".to_owned(), Json::Bool(remote));
+    }
+    if let Some(platforms) = when.platforms {
+        map.insert("platforms".to_owned(), platforms_json(platforms));
+    }
+    Some(Json::Object(map))
+}
+
+fn target_json(target: &KeybindingTarget) -> Option<Json> {
+    let id = target.id();
+    (!id.is_empty()).then(|| Json::String(id.to_owned()))
+}
+
+fn menu_json(menu: &Menu) -> Json {
+    let mut items: Vec<(String, Json)> = Vec::new();
+    if let Some(command) = target_json(&menu.target) {
+        items.push(("command".to_owned(), command));
+    }
+    items.push((
+        "where".to_owned(),
+        Json::Array(
+            menu.locations
+                .iter()
+                .map(|location| Json::String(location.name().to_owned()))
+                .collect(),
+        ),
+    ));
+    if let Some(title) = &menu.title {
+        items.push(("title".to_owned(), Json::String(title.clone())));
+    }
+    items.push((
+        "position".to_owned(),
+        Json::String(
+            match menu.position {
+                MenuPosition::Start => "start",
+                MenuPosition::End => "end",
+            }
+            .to_owned(),
+        ),
+    ));
+    if let Some(when) = when_json(&menu.when) {
+        items.push(("when".to_owned(), when));
+    }
+    Json::object(items)
+}
+
+fn keybinding_json(binding: &Keybinding) -> Json {
+    let mut items: Vec<(String, Json)> = Vec::new();
+    items.push(("key".to_owned(), Json::String(binding.key.clone())));
+    if let Some(command) = target_json(&binding.target) {
+        items.push(("command".to_owned(), command));
+    }
+    items.push(("platforms".to_owned(), platforms_json(binding.platforms)));
+    if let Some(when) = when_json(&binding.when) {
+        items.push(("when".to_owned(), when));
+    }
+    Json::object(items)
+}
+
+fn button_json(button: &Button) -> Json {
+    let mut items: Vec<(String, Json)> = Vec::new();
+    if let Some(command) = target_json(&button.target) {
+        items.push(("command".to_owned(), command));
+    }
+    items.push((
+        "where".to_owned(),
+        Json::String(
+            match button.location {
+                ButtonLocation::TabBar => "tabBar",
+                ButtonLocation::StatusBar => "statusBar",
+                ButtonLocation::Sidebar => "sidebar",
+                ButtonLocation::Toolbar => "toolbar",
+            }
+            .to_owned(),
+        ),
+    ));
+    items.push(("title".to_owned(), Json::String(button.title.clone())));
+    if let Some(icon) = &button.icon {
+        items.push((
+            "icon".to_owned(),
+            Json::String(match icon {
+                ButtonIcon::Builtin(name) => format!("winc:{name}"),
+                ButtonIcon::File(path) => path.to_string_lossy().into_owned(),
+            }),
+        ));
+    }
+    if let Some(when) = when_json(&button.when) {
+        items.push(("when".to_owned(), when));
+    }
+    Json::object(items)
+}
+
 /// 解析 `path` 中的外部工具配置文本。
 ///
 /// 单项无效时跳过该项并记录问题，其余工具仍返回。
@@ -212,7 +526,10 @@ pub fn parse_tools(path: &Path, source: &str) -> (Vec<ExternalTool>, Vec<ConfigP
 fn parse_tools_loaded(path: &Path, source: &str) -> LoadedTools {
     let Some((root, _)) = Json::parse_jsonc(source) else {
         return LoadedTools {
-            problems: vec![ConfigProblem::file(path, "外部工具配置不是有效的 JSON".to_owned())],
+            problems: vec![ConfigProblem::file(
+                path,
+                "外部工具配置不是有效的 JSON".to_owned(),
+            )],
             ..LoadedTools::default()
         };
     };
@@ -289,32 +606,22 @@ fn parse_tool_entry(value: &Json) -> Result<ParsedTool, String> {
     let command = required_string(object, "command")?;
     let args = string_array(object.get("args"), "args")?;
     let cwd = match object.get("cwd") {
-        Some(value) => Some(
-            value
-                .as_str()
-                .ok_or("cwd 必须是字符串")?
-                .to_owned(),
-        ),
+        Some(value) => Some(value.as_str().ok_or("cwd 必须是字符串")?.to_owned()),
         None => None,
     };
     let env = env_pairs(object.get("env"))?;
-    let shell = object
-        .get("shell")
-        .map_or(Ok(false), |value| value.as_bool().ok_or("shell 必须是布尔值"))?;
-    let terminal = object
-        .get("terminal")
-        .map_or(Ok(false), |value| value.as_bool().ok_or("terminal 必须是布尔值"))?;
+    let shell = object.get("shell").map_or(Ok(false), |value| {
+        value.as_bool().ok_or("shell 必须是布尔值")
+    })?;
+    let terminal = object.get("terminal").map_or(Ok(false), |value| {
+        value.as_bool().ok_or("terminal 必须是布尔值")
+    })?;
     let platforms = parse_platforms(object.get("platforms"))?;
     let stdin = parse_stdin(object.get("stdin"))?;
     let output = parse_output(object.get("output"))?;
     let save = parse_save(object.get("save"))?;
     let confirm = match object.get("confirm") {
-        Some(value) => Some(
-            value
-                .as_str()
-                .ok_or("confirm 必须是字符串")?
-                .to_owned(),
-        ),
+        Some(value) => Some(value.as_str().ok_or("confirm 必须是字符串")?.to_owned()),
         None => None,
     };
     let when = parse_when(object.get("when"))?;
@@ -456,9 +763,7 @@ fn parse_buttons(value: Option<&Json>, command_id: &str) -> Result<Vec<Button>, 
             Some(name) => button_location(name).ok_or_else(|| format!("未知按钮位置 {name}"))?,
             None => ButtonLocation::Toolbar,
         };
-        let icon = object
-            .get("icon")
-            .and_then(ButtonIcon::from_json);
+        let icon = object.get("icon").and_then(ButtonIcon::from_json);
         let when = parse_when(object.get("when"))?;
         buttons.push(Button {
             target,
@@ -518,7 +823,9 @@ fn string_array(value: Option<&Json>, field: &str) -> Result<Vec<String>, String
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    let items = value.as_array().ok_or(format!("{field} 必须是字符串数组"))?;
+    let items = value
+        .as_array()
+        .ok_or(format!("{field} 必须是字符串数组"))?;
     items
         .iter()
         .map(|item| {

@@ -84,6 +84,12 @@ pub struct Listed {
     pub host_env: Vec<&'static str>,
     /// 已信任的 Git 仓库列表：（目录名，完整路径），用于 Git 设置页撤销单个或清除全部。
     pub git_trusted_repos: Vec<(String, String)>,
+    /// 工具设置页中的工具行。
+    pub tools: Vec<ToolRowListed>,
+    /// 工具编辑页当前的工具序号，列表页为 `None`。
+    pub tool_page: Option<usize>,
+    /// 工具配置问题说明。
+    pub tool_problems: Vec<String>,
 }
 
 /// 设置项和组标题只保存 `&'static str`，[`kept`] 交出的文字记在这里，同一文字只保留一份。

@@ -5,7 +5,12 @@ use std::path::{Path, PathBuf};
 use winc_config::external::{LoadedTools, merge_tools, parse_tools};
 use winc_config::plugin::{ContextVariable, Reference, references, substitute};
 
-fn parse(source: &str) -> (Vec<winc_config::external::ExternalTool>, Vec<winc_config::ConfigProblem>) {
+fn parse(
+    source: &str,
+) -> (
+    Vec<winc_config::external::ExternalTool>,
+    Vec<winc_config::ConfigProblem>,
+) {
     parse_tools(Path::new("/tmp/tools.json"), source)
 }
 
@@ -16,10 +21,7 @@ fn project_tool_overrides_disables_and_changes_approval() {
     );
     assert!(global_problems.is_empty());
     let project = LoadedTools {
-        tools: parse(
-            r#"{"tools":[{"id":"fmt","command":"project-fmt","args":["--check"]}]}"#,
-        )
-        .0,
+        tools: parse(r#"{"tools":[{"id":"fmt","command":"project-fmt","args":["--check"]}]}"#).0,
         disabled: vec!["lint".to_owned()],
         problems: Vec::new(),
     };
@@ -28,17 +30,19 @@ fn project_tool_overrides_disables_and_changes_approval() {
         disabled: Vec::new(),
         problems: global_problems,
     };
-    let merged = merge_tools(global, Some(project), Some(PathBuf::from("/project/.winc/tools.json")));
+    let merged = merge_tools(
+        global,
+        Some(project),
+        Some(PathBuf::from("/project/.winc/tools.json")),
+    );
     assert_eq!(merged.tools.len(), 1);
     assert_eq!(merged.tools[0].id, "fmt");
     assert_eq!(merged.tools[0].run.command, "project-fmt");
     assert!(merged.project_ids.contains("fmt"));
 
-    let changed = parse(
-        r#"{"tools":[{"id":"fmt","command":"project-fmt","args":["--write"]}]}"#,
-    )
-    .0
-    .remove(0);
+    let changed = parse(r#"{"tools":[{"id":"fmt","command":"project-fmt","args":["--write"]}]}"#)
+        .0
+        .remove(0);
     assert_ne!(merged.tools[0].approval(), changed.approval());
 }
 

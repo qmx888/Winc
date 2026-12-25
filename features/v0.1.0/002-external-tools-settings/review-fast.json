@@ -1,0 +1,109 @@
+{
+  "verdict": "ESCALATE",
+  "mode": "semantic",
+  "base": "master",
+  "changedFiles": [
+    "crates/winc-app/src/app/external_tools.rs",
+    "crates/winc-app/src/app/plugins.rs",
+    "crates/winc-app/src/app/plugins/confirm.rs",
+    "crates/winc-app/src/app/plugins/contributions/tests.rs",
+    "crates/winc-app/src/app/plugins/inputs/validate.rs",
+    "crates/winc-app/src/app/plugins/shortcuts.rs",
+    "crates/winc-app/src/app/settings.rs",
+    "crates/winc-app/src/app/settings/fields.rs",
+    "crates/winc-app/src/app/settings/formatters.rs",
+    "crates/winc-app/src/app/settings/tools.rs",
+    "crates/winc-app/src/app/terminal/run/plugin/tests.rs",
+    "crates/winc-app/src/app/terminal/run/plugin/variables.rs",
+    "crates/winc-app/src/view/settings.rs",
+    "crates/winc-app/tests/external_tools.rs",
+    "crates/winc-config/src/external.rs",
+    "crates/winc-config/src/external/tests.rs",
+    "crates/winc-config/src/lib.rs",
+    "crates/winc-config/src/plugin.rs",
+    "crates/winc-config/src/plugin/interface.rs",
+    "crates/winc-config/src/plugin/scope.rs",
+    "crates/winc-config/src/plugin/snippets.rs",
+    "crates/winc-config/src/plugin/tests.rs",
+    "crates/winc-config/src/plugin/variables.rs",
+    "crates/winc-i18n/locales/en-US/tools.ftl",
+    "crates/winc-i18n/locales/zh-CN/tools.ftl",
+    "crates/winc-layout/src/settings.rs",
+    "crates/winc-layout/src/settings/controls.rs",
+    "crates/winc-layout/src/settings/listed.rs",
+    "crates/winc-layout/src/settings/names.rs",
+    "crates/winc-layout/src/settings/pages.rs",
+    "crates/winc-layout/src/settings/tools.rs",
+    "features/v0.1.0/002-external-tools-settings/design.md",
+    "features/v0.1.0/002-external-tools-settings/discovery.md",
+    "features/v0.1.0/002-external-tools-settings/e2e-checklist.md",
+    "features/v0.1.0/002-external-tools-settings/gate-config.json",
+    "features/v0.1.0/002-external-tools-settings/implementation-notes.md",
+    "features/v0.1.0/002-external-tools-settings/rules-policy.json",
+    "features/v0.1.0/002-external-tools-settings/spec.md",
+    "features/v0.1.0/002-external-tools-settings/tasks.json",
+    "features/v0.1.0/002-external-tools-settings/tasks.md",
+    "features/v0.1.0/002-external-tools-settings/test-cases.md",
+    "features/v0.1.0/002-external-tools-settings/verification.json",
+    "features/v0.1.0/002-external-tools-settings/verification.md",
+    "features/v0.1.0/release-contract.md"
+  ],
+  "directGlobs": [
+    "features/**",
+    "docs/**",
+    "*.md",
+    "**/*.md"
+  ],
+  "forceLlm": false,
+  "escalations": [
+    "non-document change requires semantic review: crates/winc-app/src/app/external_tools.rs, crates/winc-app/src/app/plugins.rs, crates/winc-app/src/app/plugins/confirm.rs, crates/winc-app/src/app/plugins/contributions/tests.rs, crates/winc-app/src/app/plugins/inputs/validate.rs, crates/winc-app/src/app/plugins/shortcuts.rs, crates/winc-app/src/app/settings.rs, crates/winc-app/src/app/settings/fields.rs ..."
+  ],
+  "checks": [
+    {
+      "id": "config",
+      "status": "ok",
+      "detail": "gate-config parsed"
+    },
+    {
+      "id": "perf-contract",
+      "status": "ok",
+      "detail": "perf contract declared"
+    },
+    {
+      "id": "scope",
+      "status": "ok",
+      "detail": "44 changed file(s) in project root"
+    },
+    {
+      "id": "secret-scan",
+      "status": "ok",
+      "detail": "no secret-like added lines"
+    },
+    {
+      "id": "debug-residue",
+      "status": "ok",
+      "detail": "no debug residue"
+    },
+    {
+      "id": "arch",
+      "status": "ok",
+      "detail": "arch guard passed (44 changed files: 30 tracked, 14 untracked)"
+    },
+    {
+      "id": "test-presence",
+      "status": "ok",
+      "detail": "changed source files paired with changed tests"
+    },
+    {
+      "id": "docs-sync",
+      "status": "ok",
+      "detail": "design/verification/implementation notes changed"
+    },
+    {
+      "id": "placeholders",
+      "status": "ok",
+      "detail": "changed and generated documents carry no template placeholders"
+    }
+  ],
+  "findings": []
+}

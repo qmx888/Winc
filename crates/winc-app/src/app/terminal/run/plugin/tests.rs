@@ -343,10 +343,15 @@ fn plugin_idea_path_macros_use_root_relative_paths_and_extension() {
         context.value(ContextVariable::FileDirRelativeToProjectRoot),
         native_path(Path::new("src"))
     );
-    assert_eq!(context.value(ContextVariable::FileExtension).as_deref(), Some("rs"));
+    assert_eq!(
+        context.value(ContextVariable::FileExtension).as_deref(),
+        Some("rs")
+    );
     assert_eq!(
         context.value(ContextVariable::ProjectName),
-        root.file_name().and_then(|name| name.to_str()).map(str::to_owned)
+        root.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
     );
 
     let context = app.plugin_command_context_at(PluginTarget::File(&outside));
@@ -358,5 +363,8 @@ fn plugin_idea_path_macros_use_root_relative_paths_and_extension() {
         context.value(ContextVariable::FileDirRelativeToProjectRoot),
         native_path(outside_dir.path())
     );
-    assert_eq!(context.value(ContextVariable::FileExtension).as_deref(), Some("txt"));
+    assert_eq!(
+        context.value(ContextVariable::FileExtension).as_deref(),
+        Some("txt")
+    );
 }

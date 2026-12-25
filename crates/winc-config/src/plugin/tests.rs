@@ -713,19 +713,30 @@ fn idea_macros_parse_and_unknown_macros_stay_literal() {
     let text = "$FilePath$ ${file:name} $Unknown$ $FileExtension$ $Prompt$";
     let found: Vec<_> = references(text).collect();
     assert_eq!(found.len(), 4);
-    assert_eq!(found[0], ("", Some(Reference::Context(ContextVariable::FilePath))));
+    assert_eq!(
+        found[0],
+        ("", Some(Reference::Context(ContextVariable::FilePath)))
+    );
     assert_eq!(found[1].0, " ");
-    assert_eq!(found[1].1, Some(Reference::Context(ContextVariable::FileName)));
+    assert_eq!(
+        found[1].1,
+        Some(Reference::Context(ContextVariable::FileName))
+    );
     assert_eq!(found[2].0, " $Unknown$ ");
-    assert_eq!(found[2].1, Some(Reference::Context(ContextVariable::FileExtension)));
+    assert_eq!(
+        found[2].1,
+        Some(Reference::Context(ContextVariable::FileExtension))
+    );
     assert_eq!(found[3].0, " ");
     assert_eq!(found[3].1, Some(Reference::Prompt));
 
-
-    let output = substitute("$Unknown$ $FilePath$ $ModuleName$", |reference| match reference {
-        Reference::Context(ContextVariable::FilePath) => Some("/a".to_owned()),
-        _ => None,
-    })
+    let output = substitute(
+        "$Unknown$ $FilePath$ $ModuleName$",
+        |reference| match reference {
+            Reference::Context(ContextVariable::FilePath) => Some("/a".to_owned()),
+            _ => None,
+        },
+    )
     .unwrap();
     assert_eq!(output, "$Unknown$ /a $ModuleName$");
 }
@@ -734,17 +745,32 @@ fn idea_macros_parse_and_unknown_macros_stay_literal() {
 fn idea_macro_table_maps_to_context_variables() {
     let cases = [
         ("$FilePath$", ContextVariable::FilePath),
-        ("$FilePathRelativeToProjectRoot$", ContextVariable::FilePathRelativeToProjectRoot),
+        (
+            "$FilePathRelativeToProjectRoot$",
+            ContextVariable::FilePathRelativeToProjectRoot,
+        ),
         ("$FileDir$", ContextVariable::FileDir),
-        ("$FileDirRelativeToProjectRoot$", ContextVariable::FileDirRelativeToProjectRoot),
+        (
+            "$FileDirRelativeToProjectRoot$",
+            ContextVariable::FileDirRelativeToProjectRoot,
+        ),
         ("$FileName$", ContextVariable::FileName),
         ("$FileNameWithoutExtension$", ContextVariable::FileStem),
         ("$FileExtension$", ContextVariable::FileExtension),
         ("$LineNumber$", ContextVariable::FileLine),
         ("$ColumnNumber$", ContextVariable::FileColumn),
-        ("$SelectionStartLineNumber$", ContextVariable::SelectionStartLine),
-        ("$SelectionEndLineNumber$", ContextVariable::SelectionEndLine),
-        ("$SelectionStartColumn$", ContextVariable::SelectionStartColumn),
+        (
+            "$SelectionStartLineNumber$",
+            ContextVariable::SelectionStartLine,
+        ),
+        (
+            "$SelectionEndLineNumber$",
+            ContextVariable::SelectionEndLine,
+        ),
+        (
+            "$SelectionStartColumn$",
+            ContextVariable::SelectionStartColumn,
+        ),
         ("$SelectionEndColumn$", ContextVariable::SelectionEndColumn),
         ("$SelectedText$", ContextVariable::SelectionText),
         ("$ProjectFileDir$", ContextVariable::ProjectRoot),

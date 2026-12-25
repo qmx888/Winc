@@ -35,6 +35,8 @@ pub enum SettingsPage {
     LanguageServices,
     /// 插件：已安装的插件及其权限。
     Plugins,
+    /// 工具：全局与项目外部工具。
+    Tools,
     /// Git：Git 模块的选项，以及生成提交信息所用的模型服务，模块关闭时不列出。
     Git,
     /// 终端：默认 shell、面板位置、字体、字号、字重和终端行为。
@@ -70,7 +72,7 @@ pub struct Modules {
 
 impl SettingsPage {
     /// 全部分类，顺序与分类栏从上到下的顺序一致。
-    pub const ALL: [SettingsPage; 15] = [
+    pub const ALL: [SettingsPage; 16] = [
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Editor,
@@ -83,6 +85,7 @@ impl SettingsPage {
         SettingsPage::Debug,
         SettingsPage::Remote,
         SettingsPage::Plugins,
+        SettingsPage::Tools,
         SettingsPage::Modules,
         SettingsPage::Keys,
         SettingsPage::About,
@@ -112,6 +115,7 @@ impl SettingsPage {
             SettingsPage::Format => t!("settings-page-format"),
             SettingsPage::LanguageServices => t!("settings-page-language-services"),
             SettingsPage::Plugins => t!("settings-page-plugins"),
+            SettingsPage::Tools => t!("settings-page-tools"),
             SettingsPage::Git => t!("settings-page-git"),
             SettingsPage::Terminal => t!("settings-page-terminal"),
             SettingsPage::Debug => t!("settings-debug-module"),
@@ -134,6 +138,7 @@ impl SettingsPage {
         };
         match self {
             SettingsPage::Plugins => listed.plugin_sections(),
+            SettingsPage::Tools => listed.tool_sections(),
             SettingsPage::General => {
                 // 「随最后一个窗口退出」只在 macOS 上列出：其他平台上关闭最后一个窗口总是退出。
                 let mut window = vec![
@@ -645,6 +650,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Keys => Setting::KeySearch,
             SettingsPage::Plugins => Setting::PluginSearch,
+            SettingsPage::Tools => Setting::ToolAction(ToolAction::NewGlobal),
             page => page.sections(&Listed::default())[0].items[0],
         }
     }
@@ -860,6 +866,9 @@ impl Setting {
             | S::CommunityStatus
             | S::CommunityRetry
             | S::CommunityPlugin(_) => SettingsPage::Plugins,
+            S::Tool(_) | S::ToolField(_) | S::ToolAction(_) | S::ToolProblem(_) => {
+                SettingsPage::Tools
+            }
             S::GitModule
             | S::TerminalModule
             | S::RemoteModule

@@ -20,6 +20,7 @@ mod plugin_keys;
 pub(super) mod shortcuts;
 mod stepper;
 mod switches;
+pub(in crate::app) mod tools;
 mod transfer;
 mod user_themes;
 mod values;
@@ -172,6 +173,8 @@ pub struct SettingsState {
     pub scrolled_at: Option<Instant>,
     /// 卡片相对窗口中央的偏移（逻辑像素），拖动标题行时改变；窗口存在期间保留，再次打开时
     /// 卡片仍在原处。
+    /// 工具设置页的配置与编辑状态。
+    pub(crate) tools: tools::ToolsState,
     pub offset: (f32, f32),
 }
 
@@ -933,6 +936,9 @@ impl App {
         self.settings_nav_into_view();
         self.reset_blink();
         self.request_redraw();
+        if page == SettingsPage::Tools {
+            self.tools_page_opened();
+        }
         if page == SettingsPage::Plugins {
             self.settings.listed.sort_installed();
             self.settings.listed.refresh_plugin_filter();

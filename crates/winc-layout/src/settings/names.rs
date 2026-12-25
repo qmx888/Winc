@@ -257,6 +257,7 @@ impl Setting {
             // 令牌保存在系统凭据存储中，不写入配置文件。
             S::GithubToken => return None,
             // 提示词保存在单独的文件中。
+            S::Tool(_) | S::ToolField(_) | S::ToolAction(_) | S::ToolProblem(_) => return None,
             S::AiCommitPrompt => return None,
         })
     }
@@ -528,6 +529,9 @@ impl Setting {
             Setting::KeySearch => t!("settings-key-search"),
             Setting::Keymap => t!("settings-keys-keymap"),
             Setting::KeyMatches => t!("settings-key-matches"),
+            Setting::Tool(_) | Setting::ToolProblem(_) => t!("settings-tools-title"),
+            Setting::ToolField(field) => field.label(),
+            Setting::ToolAction(action) => action.label(),
         }
     }
 }

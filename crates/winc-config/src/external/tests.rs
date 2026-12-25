@@ -114,9 +114,12 @@ fn parses_output_object_and_when_platforms() {
     }"#;
     let (tools, problems) = parse(source);
     assert!(problems.is_empty(), "{problems:?}");
-    assert_eq!(tools[0].output, CommandOutput::Open {
-        path: "${file:dir}/out.txt".to_owned(),
-    });
+    assert_eq!(
+        tools[0].output,
+        CommandOutput::Open {
+            path: "${file:dir}/out.txt".to_owned(),
+        }
+    );
     assert_eq!(
         tools[0].when.platforms,
         Some(Platforms::default().with(Platform::Windows))
@@ -171,7 +174,11 @@ fn project_overrides_and_disables_global_tools() {
     );
     assert!(merged.problems.is_empty(), "{:?}", merged.problems);
     assert_eq!(
-        merged.tools.iter().map(|tool| tool.id.as_str()).collect::<Vec<_>>(),
+        merged
+            .tools
+            .iter()
+            .map(|tool| tool.id.as_str())
+            .collect::<Vec<_>>(),
         ["a", "c"]
     );
     assert_eq!(merged.tools[0].run.command, "project-a");
@@ -182,7 +189,11 @@ fn project_overrides_and_disables_global_tools() {
 
 #[test]
 fn approval_changes_when_any_runtime_field_changes() {
-    let parse_one = |source: &str| parse_tools(Path::new("/tmp/tools.json"), source).0.remove(0);
+    let parse_one = |source: &str| {
+        parse_tools(Path::new("/tmp/tools.json"), source)
+            .0
+            .remove(0)
+    };
     let base = parse_one(
         r#"{"tools":[{"id":"x","command":"cmd","args":["a"],"output":"notify","when":{"extensions":["rs"]}}]}"#,
     );
@@ -225,11 +236,105 @@ fn parses_menus_keybindings_and_buttons() {
     let tool = &tools[0];
     assert_eq!(tool.menus.len(), 1);
     assert_eq!(tool.menus[0].locations.len(), 2);
-    assert_eq!(tool.menus[0].target, KeybindingTarget::Command("winc.external-tools.fmt".to_owned()));
+    assert_eq!(
+        tool.menus[0].target,
+        KeybindingTarget::Command("winc.external-tools.fmt".to_owned())
+    );
     assert_eq!(tool.keybindings.len(), 1);
     assert_eq!(tool.keybindings[0].key, "ctrl+alt+f");
-    assert_eq!(tool.keybindings[0].target, KeybindingTarget::Command("winc.external-tools.fmt".to_owned()));
+    assert_eq!(
+        tool.keybindings[0].target,
+        KeybindingTarget::Command("winc.external-tools.fmt".to_owned())
+    );
     assert_eq!(tool.buttons.len(), 1);
     assert_eq!(tool.buttons[0].location, ButtonLocation::Toolbar);
     assert_eq!(tool.buttons[0].title, "Format");
 }
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("winc-external-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn writes_tools_and_disabled_entries_roundtrip() {
+    let dir = temp_dir("roundtrip");
+    let path = dir.join("tools.json");
+    let (tools, problems) = parse(
+        r#"{
+          "tools": [
+            {
+              "id": "fmt",
+              "name": "Format",
+              "command": "jq",
+              "args": [".", "--indent", "2"],
+              "cwd": "${project:root}",
+              "env": {"A": "1"},
+              "shell": true,
+              "terminal": true,
+              "platforms": ["macos", "linux"],
+              "stdin": "selection",
+              "output": "replaceSelection",
+              "save": "file",
+              "confirm": "Run?",
+              "when": {"extensions": ["json"], "remote": false},
+              "menus": [{"where": ["editor"], "title": "Format"}],
+              "keybindings": [{"key": "ctrl+alt+f"}],
+              "buttons": [{"where": "toolbar", "title": "Format", "icon": "winc:play"}]
+            }
+          ]
+        }"#,
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    write_tools(&path, &tools, &["off".to_owned()]).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let (loaded, problems) = parse_tools(&path, &saved);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "fmt");
+    assert_eq!(loaded[0].name, "Format");
+    assert_eq!(loaded[0].run.command, "jq");
+    assert_eq!(loaded[0].run.args, [".", "--indent", "2"]);
+    assert_eq!(loaded[0].run.cwd.as_deref(), Some("${project:root}"));
+    assert_eq!(loaded[0].run.env, [("A".to_owned(), "1".to_owned())]);
+    assert!(loaded[0].shell);
+    assert!(loaded[0].terminal);
+    assert_eq!(loaded[0].output, CommandOutput::ReplaceSelection);
+    assert_eq!(loaded[0].save, CommandSave::File);
+    assert_eq!(loaded[0].confirm.as_deref(), Some("Run?"));
+    assert_eq!(loaded[0].menus.len(), 1);
+    assert_eq!(loaded[0].keybindings.len(), 1);
+    assert_eq!(loaded[0].buttons.len(), 1);
+    let loaded_file = parse_tools_loaded(&path, &saved);
+    assert_eq!(loaded_file.disabled, ["off"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_invalid_tool_without_overwriting() {
+    let dir = temp_dir("invalid");
+    let path = dir.join("tools.json");
+    let (mut tools, _) = parse(r#"{"tools":[{"id":"ok","command":"true"}]}"#);
+    write_tools(&path, &tools, &[]).unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    tools[0].run.command.clear();
+    assert!(write_tools(&path, &tools, &[]).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saves_project_tools_under_winc_directory() {
+    let root = temp_dir("project");
+    let (tools, _) = parse(r#"{"tools":[{"id":"ok","command":"true"}]}"#);
+    save_project_tools(&root, &tools, &["off".to_owned()]).unwrap();
+    let path = project_tools_path(&root);
+    assert!(path.ends_with(".winc/tools.json"));
+    let (loaded, problems) = parse_tools(&path, &std::fs::read_to_string(&path).unwrap());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(loaded[0].id, "ok");
+    let _ = std::fs::remove_dir_all(&root);
+}
+

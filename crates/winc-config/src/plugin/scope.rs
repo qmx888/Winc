@@ -137,7 +137,10 @@ impl Scope<'_> {
                 Reference::Unknown(_) => {
                     return Err(mark(Reason::UnknownVariable(written(reference))));
                 }
-                Reference::Input(_) | Reference::Context(_) | Reference::Nearest(_) | Reference::Prompt => {
+                Reference::Input(_)
+                | Reference::Context(_)
+                | Reference::Nearest(_)
+                | Reference::Prompt => {
                     let name = written(reference);
                     return Err(mark(match kind {
                         ToolKind::Formatter => Reason::ToolVariable(name),

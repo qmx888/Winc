@@ -652,6 +652,13 @@ impl App {
         if let Setting::NewTheme(dark) = setting {
             return self.new_theme(dark);
         }
+        match setting {
+            Setting::Tool(index) => return self.open_tool_editor(index),
+            Setting::ToolAction(action) => return self.tool_action(action),
+            Setting::ToolField(_) => return self.settings_start_editing(setting),
+            Setting::ToolProblem(_) => return,
+            _ => {}
+        }
         let Some(row) = self.settings_layout().row(setting).copied() else {
             return;
         };

@@ -252,6 +252,7 @@ fn draw_nav_row(
         SettingsPage::Format => icons::format(frame, icon, p.text, layout.nav),
         SettingsPage::LanguageServices => icons::language_server(frame, icon, p.text, layout.nav),
         SettingsPage::Plugins => icons::package(frame, icon, p.text, layout.nav),
+        SettingsPage::Tools => icons::sliders(frame, icon, p.text, layout.nav),
         SettingsPage::Git => icons::git(frame, icon, 1.0, p.text, layout.nav),
         SettingsPage::Terminal => icons::console(frame, icon, p.text, layout.nav),
         SettingsPage::Debug => icons::bug_scaled(frame, icon, 1.0, p.text, layout.nav),
@@ -443,6 +444,12 @@ fn draw_row(
             .editor
             .find_language(id)
             .map_or(id, |language| language.name),
+        Setting::Tool(i) => app
+            .settings
+            .listed
+            .tools
+            .get(i)
+            .map_or("", |row| winc_layout::kept(&row.label())),
         Setting::GitTrustedRepo(i) => app
             .settings
             .listed

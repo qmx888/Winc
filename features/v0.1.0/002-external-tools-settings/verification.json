@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "V1",
+      "kind": "acceptance",
+      "claim": "External Tools settings page config/layout/i18n targeted tests pass",
+      "command": "cargo test -p winc-config --lib external && cargo test -p winc-layout --lib settings::tools && cargo test -p winc-i18n",
+      "covers": [
+        "crates/winc-config/src/external.rs",
+        "crates/winc-config/src/external/tests.rs",
+        "crates/winc-layout/src/settings/tools.rs",
+        "crates/winc-layout/src/settings/pages.rs",
+        "crates/winc-app/src/app/settings/tools.rs",
+        "crates/winc-i18n/locales/en-US/tools.ftl",
+        "crates/winc-i18n/locales/zh-CN/tools.ftl"
+      ],
+      "scenarios": [
+        "AC-01",
+        "AC-02",
+        "AC-03",
+        "AC-04",
+        "AC-05",
+        "AC-06",
+        "AC-07",
+        "AC-08",
+        "AC-09",
+        "AC-10",
+        "AC-11",
+        "AC-12",
+        "AC-13"
+      ],
+      "level": "sampled",
+      "red": {
+        "command": "cargo test -p winc-config --lib external && cargo test -p winc-layout --lib settings::tools && cargo test -p winc-i18n",
+        "phase": "red",
+        "exit": 101,
+        "coversSha256": "4e30d9ab638c6d28f91ffa7308f5e8a8d5a5117419fd03b1253b49ac41b0dc11",
+        "output": "\nrunning 14 tests\ntest external::tests::approval_key_keeps_absolute_tool_id_as_part_of_path ... ok\ntest external::tests::rejects_duplicate_ids ... ok\ntest external::tests::disables_tool_without_requiring_command ... ok\ntest external::tests::parses_output_object_and_when_platforms ... ok\ntest external::tests::parses_tool_fields_and_defaults ... ok\ntest external::tests::parses_menus_keybindings_and_buttons ... ok\ntest external::tests::reports_invalid_top_level ... ok\ntest external::tests::skips_invalid_item_and_reports_problem ... ok\ntest external::tests::project_overrides_and_disables_global_tools ... ok\ntest external::tests::approval_changes_when_any_runtime_field_changes ... ok\ntest external::tests::seeded_red_for_verification ... FAILED\ntest external::tests::writes_tools_and_disabled_entries_roundtrip ... ok\ntest external::tests::saves_project_tools_under_winc_directory ... ok\ntest external::tests::rejects_invalid_tool_without_overwriting ... ok\n\nfailures:\n\n---- external::tests::seeded_red_for_verification stdout ----\n\nthread 'external::tests::seeded_red_for_verification' (10657674) panicked at crates/winc-config/src/external/tests.rs:343:5:\nseeded red\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    external::tests::seeded_red_for_verification\n\ntest result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 77 filtered out; finished in 0.02s\n\n   Compiling winc-config v0.0.0 (/Users/lwf/workspace/myproject/ref/Winc/crates/winc-config)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s\n     Running unittests src/lib.rs (target/debug/deps/winc_config-7d33c6d369185532)\nerror: test failed, to rerun pass `-p winc-config --lib`\n"
+      },
+      "green": {
+        "command": "cargo test -p winc-config --lib external && cargo test -p winc-layout --lib settings::tools && cargo test -p winc-i18n",
+        "phase": "green",
+        "exit": 0,
+        "coversSha256": "a2692a03d05b3409daf0a0c1890968d5f1ecf4880dd26b2801ddfc2c8e3c9f90",
+        "output": "\nrunning 13 tests\ntest external::tests::approval_key_keeps_absolute_tool_id_as_part_of_path ... ok\ntest external::tests::rejects_duplicate_ids ... ok\ntest external::tests::parses_menus_keybindings_and_buttons ... ok\ntest external::tests::disables_tool_without_requiring_command ... ok\ntest external::tests::parses_output_object_and_when_platforms ... ok\ntest external::tests::parses_tool_fields_and_defaults ... ok\ntest external::tests::skips_invalid_item_and_reports_problem ... ok\ntest external::tests::reports_invalid_top_level ... ok\ntest external::tests::project_overrides_and_disables_global_tools ... ok\ntest external::tests::approval_changes_when_any_runtime_field_changes ... ok\ntest external::tests::writes_tools_and_disabled_entries_roundtrip ... ok\ntest external::tests::saves_project_tools_under_winc_directory ... ok\ntest external::tests::rejects_invalid_tool_without_overwriting ... ok\n\ntest result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 77 filtered out; finished in 0.04s\n\n\nrunning 3 tests\ntest settings::tools::tests::tool_editor_sections_expose_fields_actions_and_variables ... ok\ntest settings::tools::tests::tools_page_is_listed_and_maps_settings ... ok\ntest settings::tools::tests::tool_sections_list_rows_problems_and_variables ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n\nrunning 3 tests\ntest tests::chinese_tags_pick_the_script_matching_locale ... ok\ntest tests::external_locale_overrides_known_keys_and_falls_back_for_missing_ones ... ok\ntest tests::every_message_formats_without_errors ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n   Compiling winc-config v0.0.0 (/Users/lwf/workspace/myproject/ref/Winc/crates/winc-config)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.97s\n     Running unittests src/lib.rs (target/debug/deps/winc_config-7d33c6d369185532)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s\n     Running unittests src/lib.rs (target/debug/deps/winc_layout-15b20dd6da9e0cbc)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s\n     Running unittests src/lib.rs (target/debug/deps/winc_i18n-885f4e843ef7e3e8)\n   Doc-tests winc_i18n\n"
+      }
+    }
+  ],
+  "notVerified": [
+    {
+      "item": "AC-03..AC-10 真实窗口手动冒烟",
+      "reason": "本环境无窗口，仅完成定向测试与编译检查；变量插入、对话框与打开配置未做真实 UI 冒烟。"
+    },
+    {
+      "item": "AC-11 无项目提示 takeover",
+      "reason": "仅验证项目根为空时提示逻辑代码路径，未做窗口手动验证。"
+    }
+  ]
+}

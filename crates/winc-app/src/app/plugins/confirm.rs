@@ -52,7 +52,10 @@ impl App {
         let message = if let Some(message) = command.command.confirm.as_deref() {
             message.to_owned()
         } else {
-            t!("external-tool-confirm", name = command.command.run.name.as_str())
+            t!(
+                "external-tool-confirm",
+                name = command.command.run.name.as_str()
+            )
         };
         let detail = command.command.run.name.as_str();
         let shown = self.show_alert(&message, detail, buttons, None, |index, _| {

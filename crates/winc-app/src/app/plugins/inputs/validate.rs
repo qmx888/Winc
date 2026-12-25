@@ -52,7 +52,10 @@ pub(in crate::app::plugins) fn input_default(
                 Reference::Setting(key) => settings.get(key).cloned(),
                 Reference::Context(ContextVariable::SelectionText) => None,
                 Reference::Context(variable) => context.value(variable),
-                Reference::Input(_) | Reference::Nearest(_) | Reference::Unknown(_) | Reference::Prompt => None,
+                Reference::Input(_)
+                | Reference::Nearest(_)
+                | Reference::Unknown(_)
+                | Reference::Prompt => None,
             })
             .unwrap_or_default()
         },

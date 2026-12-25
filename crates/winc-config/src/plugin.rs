@@ -84,8 +84,7 @@ pub use snippets::{
 };
 pub use variables::{
     ContextVariable, Reference, ShellSpot, idea_written, references, shell_forbidden, shell_spots,
-    shell_words,
-    substitute, tool_command, whole_reference, written,
+    shell_words, substitute, tool_command, whole_reference, written,
 };
 pub use when::{MAX_PROJECT_FILE_SEGMENTS, When, git_host_setting, segment_matches};
 

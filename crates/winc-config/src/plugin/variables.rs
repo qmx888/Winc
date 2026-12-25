@@ -346,8 +346,7 @@ pub fn whole_reference(text: &str) -> Option<Reference<'_>> {
     let mut found = references(text);
     match (found.next(), found.next()) {
         (Some(("", Some(reference))), None)
-            if text == written(reference)
-                || idea_written(reference).as_deref() == Some(text) =>
+            if text == written(reference) || idea_written(reference).as_deref() == Some(text) =>
         {
             Some(reference)
         }

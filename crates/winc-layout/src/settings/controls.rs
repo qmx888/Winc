@@ -22,6 +22,7 @@ impl Setting {
                 | Setting::RemoteEnv(_)
                 | Setting::HostServerDir
                 | Setting::HostEnv(_)
+                | Setting::ToolField(_)
         ) || matches!(
             self,
             Setting::PluginValue(
@@ -268,7 +269,8 @@ impl Setting {
             | Setting::RemoteEnv(_)
             | Setting::HostShell
             | Setting::HostServerDir
-            | Setting::HostEnv(_) => SettingControl::Command,
+            | Setting::HostEnv(_)
+            | Setting::ToolField(_) => SettingControl::Command,
             Setting::SkipOnSave
             | Setting::Language
             | Setting::BackgroundImage
@@ -319,7 +321,9 @@ impl Setting {
             | Setting::CancelTheme
             | Setting::PluginEditInputs(_)
             | Setting::PluginForgetInputs(_)
-            | Setting::PluginResetAll(_) => SettingControl::Action,
+            | Setting::PluginResetAll(_)
+            | Setting::Tool(_)
+            | Setting::ToolAction(_) => SettingControl::Action,
             Setting::PluginsEmpty
             | Setting::CommunityStatus
             | Setting::PluginRememberedEmpty(_)
@@ -336,7 +340,8 @@ impl Setting {
             | Setting::PluginProject
             | Setting::PluginProblem(..)
             | Setting::PluginRequired(..)
-            | Setting::PluginShown(..) => SettingControl::Search,
+            | Setting::PluginShown(..)
+            | Setting::ToolProblem(_) => SettingControl::Search,
             Setting::KeySearch | Setting::PluginSearch => SettingControl::Search,
             Setting::Version => SettingControl::Product,
             Setting::ThemePreview => SettingControl::Preview,
@@ -426,7 +431,9 @@ impl ActionButton {
 
     /// 返回设置项 `setting` 的按钮；导入主题时「保存」写作「保存副本」。
     pub fn new(setting: Setting, listed: &Listed) -> Self {
-        let label = if setting == Setting::SaveTheme && listed.theme_import == Some(true) {
+        let label = if let Setting::Tool(index) = setting {
+            listed.tools.get(index).map_or("", |row| kept(&row.label()))
+        } else if setting == Setting::SaveTheme && listed.theme_import == Some(true) {
             t!("theme-import-copy")
         } else {
             setting.label()
@@ -439,6 +446,8 @@ impl ActionButton {
                 | Setting::PluginEditInputs(_)
                 | Setting::PluginForgetInputs(_)
                 | Setting::PluginResetAll(_)
+                | Setting::ToolAction(_)
+                | Setting::Tool(_)
         );
         Self { label, plus }
     }

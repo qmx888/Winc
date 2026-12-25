@@ -163,7 +163,6 @@ fn substitute_named(
     Ok(output)
 }
 
-
 fn anchored_tail(tail: &str) -> Option<&str> {
     if tail.is_empty() {
         Some(".")

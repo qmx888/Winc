@@ -20,6 +20,7 @@ mod pages;
 mod parts;
 mod plugins;
 mod required;
+mod tools;
 pub use plugins::{
     CommunityAction, CommunityPluginRow, CommunityView, DETAIL_PAD_X, DETAIL_PAD_Y,
     PLUGIN_SETTING_INDENT, PROVIDES_GAP, PluginFilePageLine, PluginInputsListed, PluginKeyLine,
@@ -38,6 +39,7 @@ pub use listed::*;
 pub use pages::*;
 pub use parts::*;
 pub use required::*;
+pub use tools::*;
 
 /// 一页中的一组设置项，共用一块底色，可以带标题。
 #[derive(Debug, Clone, PartialEq)]
@@ -586,6 +588,14 @@ pub enum Setting {
     KeyMatches,
     /// 「快捷键」页顶部的搜索框。
     ///
+    /// 工具设置页中的第几项工具，参数为列表中的序号。
+    Tool(usize),
+    /// 工具编辑页中的一个文本字段。
+    ToolField(ToolField),
+    /// 工具设置页中的一个动作按钮。
+    ToolAction(ToolAction),
+    /// 工具设置页中的一条配置问题，参数为问题序号。
+    ToolProblem(usize),
     /// 该页没有设置项，选中这一项即表示停留在该页。
     KeySearch,
 }

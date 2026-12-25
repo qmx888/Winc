@@ -17,6 +17,7 @@
 | ExternalToolSet（全局/项目工具配置集） | F001-external-tools | 工具配置的读取、合并、校验、写入 |
 | ExternalTool（外部工具定义） | F001-external-tools | 命令、参数、cwd、env、stdin、output、菜单、快捷键等定义 |
 | MacroContext（宏解析上下文） | F001-external-tools | IDEA 宏与内部变量的解析、取值与转义 |
+| ToolSettingsPage（工具设置页视图） | F002-external-tools-settings | 设置页的列表、编辑、变量选择、测试运行与保存交互；持久化调用 F001 的 ExternalToolSet 服务 |
 
 **规则**：
 - 非 Owner Feature 的 AC 中不得出现其他对象的"创建/修改/删除"行为，只能"读取"或"调用" Owner 的 Service
@@ -46,7 +47,8 @@
 
 | Feature | 依赖（必须先完成） | 说明 |
 |---------|-----------------|------|
-| F001-external-tools | 无 | 本版本仅此 feature |
+| F001-external-tools | 无 | 外部工具配置、执行与 IDEA 宏能力 |
+| F002-external-tools-settings | F001-external-tools | 补齐 F001 的 T007 工具设置页，依赖 F001 的配置合并、审批与执行链路 |
 
 ---
 
@@ -65,3 +67,4 @@
 | 日期 | 变更内容 | 影响范围 |
 |------|---------|---------|
 | 2026-12-26 | 初始版本：v0.1.0 仅 F001-external-tools；轨道 full-sdd（新增跨模块 External Tools 能力与 IDEA 宏契约，涉及 winc-config/winc-app/winc-layout/winc-keymap/winc-i18n，需完整 spec/design/test-cases） | 全版本 |
+| 2026-12-26 | 新增 F002-external-tools-settings，轨道 full-sdd（补齐 T007 工具设置页，涉及 winc-layout/winc-app/winc-config 跨模块 UI 与持久化，需完整 spec/design/test-cases） | F002 |
