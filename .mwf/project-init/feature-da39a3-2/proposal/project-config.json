@@ -1,0 +1,13 @@
+{
+  "routing": {
+    "mode": "trail"
+  },
+  "gate-config": {
+    "architecture": {
+      "file": "docs/architecture.md"
+    },
+    "rules": {
+      "dir": ".agents/rules"
+    }
+  }
+}
