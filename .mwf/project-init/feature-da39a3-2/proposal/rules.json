@@ -1,0 +1,42 @@
+{
+  "mode": "harvest",
+  "rulesDir": ".agents/rules",
+  "rules": [
+    {
+      "file": "winc-config.md",
+      "paths": [
+        "crates/winc-config/**"
+      ],
+      "title": "winc-config module rules",
+      "rules": [
+        "MUST 解析插件变量时通过 `plugin::references` 保留未知 `${...}` 原样，不丢弃未识别片段",
+        "MUST 新增运行配置字段时同步扩展 `RunConfig::approval` 的审批哈希输入",
+        "NEVER 让 `winc-config` 依赖 `winc-app`、`winc-editor` 或 `winc-layout`"
+      ]
+    },
+    {
+      "file": "winc-app.md",
+      "paths": [
+        "crates/winc-app/**"
+      ],
+      "title": "winc-app module rules",
+      "rules": [
+        "MUST 选区变量经 `PluginCommandContext::value` 返回时不受 64 KiB 上限截断",
+        "MUST 新增 `ContextVariable` 变体时同步更新 `PluginCommandContext::value` 的穷举匹配",
+        "NEVER 让 `winc-app` 被 `winc-editor` 或 `winc-layout` 反向依赖"
+      ]
+    },
+    {
+      "file": "winc-i18n.md",
+      "paths": [
+        "crates/winc-i18n/**"
+      ],
+      "title": "winc-i18n module rules",
+      "rules": [
+        "MUST 新增界面文案同时写入 `en-US` 与 `zh-CN` 语言包",
+        "MUST 界面文案通过 `winc_i18n::t!` 宏与 Fluent 语言包获取，不硬编码用户可见文字",
+        "NEVER 让 `winc-i18n` 依赖其他 workspace crate 或引入界面层类型"
+      ]
+    }
+  ]
+}

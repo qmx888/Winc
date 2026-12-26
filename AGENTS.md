@@ -1,5 +1,4 @@
 # PROJECT KNOWLEDGE BASE
-
 **Generated:** 2026-12-26
 
 ## OVERVIEW
@@ -11,6 +10,8 @@ Stack: Rust 1.99.1（edition 2024）、Cargo workspace、winit、ropey、cpui-re
 ```
 crates/            工作区各 crate，按职责拆分
 xtask/             开发自动化（测试、基准、打包）
+docs/              架构图与被忽略的文档目录
+features/          项目文档与功能产物
 release/           各平台发布脚本与签名说明
 .github/           CI、发布、Issue 模板与贡献指南
 .winc/run.json     项目运行配置示例
@@ -44,7 +45,7 @@ release/           各平台发布脚本与签名说明
 ## COMMANDS
 | Action | Command |
 |--------|---------|
-| Build/Run | `cargo run --release`（`-- <path>` 打开文件/目录） |
+| Build/Run | `cargo run --release`（`-- 路径` 打开文件/目录） |
 | Test（改动 crate） | `cargo xtask test`（macOS/Linux，相对 HEAD） |
 | Test（全部） | `cargo xtask test --all` |
 | Test（Windows） | `cargo test --workspace --locked --no-fail-fast` |
@@ -71,7 +72,7 @@ release/           各平台发布脚本与签名说明
 * **PR**: 面向 `dev` 分支，每个 PR 必须关联 Issue 并签署 CLA
 
 ## WHERE TO LOOK
-* **Source**: `crates/<crate>/src/`
+* **Source**: `crates/*/src/`
 * **Tests**: 同 crate 内 `tests.rs`、`src/**/tests/`、`crates/*/tests/`
 * **i18n**: `crates/winc-i18n/locales/{en-US,zh-CN}/`
 * **CI**: `.github/workflows/ci.yml`
@@ -79,12 +80,15 @@ release/           各平台发布脚本与签名说明
 * **贡献指南**: `.github/CONTRIBUTING.md`
 * **项目配置示例**: `.winc/run.json`
 * **架构说明**: `README.md`（crate 职责表）
+* **架构图**: `docs/architecture.md`（模块边界、对外契约、依赖方向）
+* **术语表**: `GLOSSARY.md`
+* **架构决策**: `docs/adr/`
 
 ## NOTES
 * 仓库默认分支为 `dev`；`main` 只接受 `dev` 合入，合入即触发版本发布
 * 版本号唯一来源是根目录 `VERSION`，crate 的 `Cargo.toml` 不带版本号
-* CI 用 `cargo xtask test` 只测受影响的 crate 及其反向依赖；文档/配置变更会触发全量
+* CI 在 `.github/workflows/ci.yml` 中自行计算受影响 crate 及反向依赖，并直接运行 `cargo clippy`、`cargo doc`、`cargo test`；本地用 `cargo xtask test` 测受影响 crate
 * Windows 需 `git config --global core.autocrlf false`，测试按 LF 比较
 * 远端（SSH）功能涉及 `winc-backend`、`winc-server`，CI 有独立的 Windows SSH 主机测试
 * 终端测试会启动本机 shell；字体测试需要等宽与 CJK 字体
-* `release/out/`、`target/`、`samples/` 已被 `.gitignore` 忽略
+* `release/out/`、`target/`、`samples/`、`docs/` 已被 `.gitignore` 忽略
