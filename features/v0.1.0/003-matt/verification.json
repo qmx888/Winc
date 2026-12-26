@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "checks": [
+    {
+      "id": "V1",
+      "kind": "acceptance",
+      "claim": "Justfile 大纲：配方列为 Function、赋值列为 Variable、import/mod 列为 Module；三个 Gherkin 场景经符号提取 seam 验证",
+      "command": "cargo test -p winc-editor --lib navigation::symbols",
+      "covers": [
+        "crates/winc-editor/src/navigation/symbols.rs",
+        "crates/winc-editor/src/navigation/symbols/tests.rs"
+      ],
+      "scenarios": [
+        "配方列为函数",
+        "静默配方与属性行",
+        "赋值列为变量且不与配方混淆"
+      ],
+      "level": "sampled",
+      "red": {
+        "command": "cargo test -p winc-editor --lib navigation::symbols",
+        "phase": "red",
+        "exit": 101,
+        "coversSha256": "7d2bfb8a2a3f90ef32690b2db9aefc919169fd1eae8cb4235381be95c3f853ae",
+        "output": "\nrunning 2 tests\ntest navigation::symbols::tests::just_recipes_are_functions_and_assignments_are_variables ... FAILED\ntest navigation::symbols::tests::just_silent_recipes_attributes_and_imports_are_handled ... FAILED\n\nfailures:\n\n---- navigation::symbols::tests::just_recipes_are_functions_and_assignments_are_variables stdout ----\n\nthread 'navigation::symbols::tests::just_recipes_are_functions_and_assignments_are_variables' (14904311) panicked at crates/winc-editor/src/navigation/symbols/tests.rs:27:5:\nassertion `left == right` failed\n  left: []\n right: [(\"version\", Variable), (\"flags\", Variable), (\"build\", Function), (\"deploy\", Function)]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n---- navigation::symbols::tests::just_silent_recipes_attributes_and_imports_are_handled stdout ----\n\nthread 'navigation::symbols::tests::just_silent_recipes_attributes_and_imports_are_handled' (14904312) panicked at crates/winc-editor/src/navigation/symbols/tests.rs:50:5:\nassertion `left == right` failed\n  left: [(\"build\", Module)]\n right: [(\"test\", Function), (\"server\", Function), (\"shared/flags.just\", Module), (\"build\", Module)]\n\n\nfailures:\n    navigation::symbols::tests::just_recipes_are_functions_and_assignments_are_variables\n    navigation::symbols::tests::just_silent_recipes_attributes_and_imports_are_handled\n\ntest result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 272 filtered out; finished in 0.00s\n\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s\n     Running unittests src/lib.rs (target/debug/deps/winc_editor-6f895035de24482d)\nerror: test failed, to rerun pass `-p winc-editor --lib`\n"
+      },
+      "green": {
+        "command": "cargo test -p winc-editor --lib navigation::symbols",
+        "phase": "green",
+        "exit": 0,
+        "coversSha256": "48a682e6a4c244904cf4e61b277c582355ea986899fdade2ca9c48122934f253",
+        "output": "\nrunning 2 tests\ntest navigation::symbols::tests::just_silent_recipes_attributes_and_imports_are_handled ... ok\ntest navigation::symbols::tests::just_recipes_are_functions_and_assignments_are_variables ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 272 filtered out; finished in 0.03s\n\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s\n     Running unittests src/lib.rs (target/debug/deps/winc_editor-6f895035de24482d)\n"
+      }
+    }
+  ],
+  "notVerified": []
+}

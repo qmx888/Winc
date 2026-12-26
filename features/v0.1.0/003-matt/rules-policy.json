@@ -1,0 +1,5 @@
+{
+  "mode": "harvest",
+  "rulesDir": ".agents/rules",
+  "signals": ["existing-layer", "many-files"]
+}

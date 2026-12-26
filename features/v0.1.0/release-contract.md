@@ -49,6 +49,7 @@
 |---------|-----------------|------|
 | F001-external-tools | 无 | 外部工具配置、执行与 IDEA 宏能力 |
 | F002-external-tools-settings | F001-external-tools | 补齐 F001 的 T007 工具设置页，依赖 F001 的配置合并、审批与执行链路 |
+| F003-matt | 无 | Justfile（justfile）语言的大纲识别：在 winc-editor 符号识别模块新增语言规则，不新增领域对象，只扩展既有 Symbol 提取 |
 
 ---
 
@@ -68,3 +69,4 @@
 |------|---------|---------|
 | 2026-12-26 | 初始版本：v0.1.0 仅 F001-external-tools；轨道 full-sdd（新增跨模块 External Tools 能力与 IDEA 宏契约，涉及 winc-config/winc-app/winc-layout/winc-keymap/winc-i18n，需完整 spec/design/test-cases） | 全版本 |
 | 2026-12-26 | 新增 F002-external-tools-settings，轨道 full-sdd（补齐 T007 工具设置页，涉及 winc-layout/winc-app/winc-config 跨模块 UI 与持久化，需完整 spec/design/test-cases） | F002 |
+| 2026-12-26 | 新增 F003-matt，轨道 matt/idea-to-ship（Justfile 大纲识别：winc-editor 符号识别加语言规则，单模块小改动） | F003 |

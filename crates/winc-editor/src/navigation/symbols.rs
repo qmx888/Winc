@@ -219,6 +219,21 @@ static SHELL_FUNCTION: LazyLock<Regex> =
 static MAKE_TARGET: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(?P<name>[\w./%$(){}-]+)\s*::?(?:[^=]|$)"));
 
+/// Just 的顶层赋值（`name := 值`、`name += 值`）；`export` 与 `alias` 前缀一并剥去。
+static JUST_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:export\s+|alias\s+)?(?P<name>[A-Za-z_][\w-]*)\s*[:+]?=").unwrap()
+});
+
+/// Just 的配方头：行首（无缩进）可选 `@` 静默前缀，名字后跟参数，以冒号收尾；参数里可以写
+/// `=`（默认值），但不能有 `:` 或 `#`，因此 `name := 值` 的赋值不会误判为配方。
+static JUST_RECIPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^@?(?P<name>[A-Za-z_][\w-]*)(?:\s+[^:=#][^:#]*)?:\s*(?:#.*)?$").unwrap()
+});
+
+/// Just 的引用：`import '路径'`、`mod 模块名`，名字是去掉引号的路径或模块名。
+static JUST_IMPORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:import|mod)\s+'?(?P<name>[\w/.-]+)'?").unwrap());
+
 /// Markdown 标题：行首的 `#` 到 `######` 加标题文字，末尾的 `#` 不属于标题。
 static HEADING: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(?P<hashes>#{1,6})\s+(?P<name>.*?)\s*#*\s*$"));
@@ -271,6 +286,10 @@ struct CContext {
     /// 是否位于行首 `typedef` 开始、尚未被行首 `}` 结束的块内：块后的名字是类型。
     typedef_block: bool,
 }
+
+/// 符号识别的用例：只测「文本 → 符号列表」的外部行为。
+#[cfg(test)]
+mod tests;
 
 /// 返回 `text` 中的符号，按行号从小到大排列。
 ///
@@ -737,6 +756,26 @@ fn recognize(
                 && !caps["name"].starts_with('.')
             {
                 return found(&caps, SymbolKind::Function);
+            }
+            return None;
+        }
+        "justfile" => {
+            if let Some(caps) = JUST_ASSIGN.captures(content) {
+                return found(&caps, SymbolKind::Variable);
+            }
+            if let Some(caps) = JUST_RECIPE.captures(content) {
+                return found(&caps, SymbolKind::Function);
+            }
+            if let Some(caps) = JUST_IMPORT.captures(content) {
+                let name = caps.name("name")?;
+                let col = content[..name.start()].chars().count();
+                return Some((
+                    name.as_str().to_owned(),
+                    SymbolKind::Module,
+                    col,
+                    indent,
+                    None,
+                ));
             }
             return None;
         }
