@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use winc_i18n::{Revision, t};
 
 use super::*;
-use crate::macos::{CommandItem, CommandMenu, CommandMenuKind};
+use crate::macos::{CommandItem, CommandMenu, CommandMenuItem, CommandMenuKind};
 use winc_keymap::{Action, Context, Lookup, Module, Os, Stroke};
 
 /// 各命令菜单和其中的命令，`None` 是分隔线；关掉的模块的命令不列出。
@@ -100,6 +100,9 @@ const MENUS: [(CommandMenuKind, &[Option<Action>]); 5] = {
 
 /// 菜单项编号中菜单的序号所占的倍数：编号为菜单的序号乘以它，加上项的序号。
 const TAG_STRIDE: isize = 100;
+
+/// 外部工具菜单项的编号起点：命令菜单项编号从 0 起，远小于这个值。
+const TOOL_TAG_BASE: isize = 1_000_000;
 
 /// 建菜单时的状态：键位表、界面文字的版本和各模块的开关；与上次相同时不重建。
 type Built = (usize, Revision, [bool; 5]);
@@ -215,7 +218,7 @@ impl App {
         ];
         (MENUS.iter().zip(titles).enumerate())
             .map(|(m, (&(kind, actions), title))| {
-                let mut items: Vec<Option<CommandItem>> = Vec::new();
+                let mut items: Vec<Option<CommandMenuItem>> = Vec::new();
                 for (i, action) in actions.iter().enumerate() {
                     let Some(action) = action else {
                         if items.last().is_some_and(Option::is_some) {
@@ -224,15 +227,35 @@ impl App {
                         continue;
                     };
                     if self.module_enabled(action.module()) {
-                        items.push(Some(CommandItem {
+                        items.push(Some(CommandMenuItem::Item(CommandItem {
                             title: action.title().to_owned(),
                             tag: m as isize * TAG_STRIDE + i as isize,
                             key: menu_key(*action),
-                        }));
+                        })));
                     }
                 }
                 if items.last().is_some_and(Option::is_none) {
                     items.pop();
+                }
+                // 对齐 IDEA：编辑菜单末尾的「外部工具」组列出配置的外部工具。
+                if kind == CommandMenuKind::Edit {
+                    let tools = winc_config::external::load_merged_tools(self.editor.root());
+                    if !tools.tools.is_empty() {
+                        items.push(None);
+                        items.push(Some(CommandMenuItem::Submenu(
+                            t!("settings-tools-title").to_owned(),
+                            tools
+                                .tools
+                                .iter()
+                                .enumerate()
+                                .map(|(index, tool)| CommandItem {
+                                    title: tool.name.clone(),
+                                    tag: TOOL_TAG_BASE + index as isize,
+                                    key: None,
+                                })
+                                .collect(),
+                        )));
+                    }
                 }
                 CommandMenu {
                     title: title.to_owned(),
@@ -245,6 +268,18 @@ impl App {
 
     /// 选中了命令菜单中编号为 `tag` 的项：与按下它的快捷键一样执行对应的命令。
     pub(in crate::app) fn run_command_menu(&mut self, tag: isize) {
+        if tag >= TOOL_TAG_BASE {
+            let index = usize::try_from(tag - TOOL_TAG_BASE).unwrap_or(usize::MAX);
+            let tool = winc_config::external::load_merged_tools(self.editor.root())
+                .tools
+                .get(index)
+                .cloned();
+            if let Some(tool) = tool {
+                self.run_plugin_command_by_id(&format!("winc.external-tools.{}", tool.id));
+                self.request_redraw();
+            }
+            return;
+        }
         let (menu, item) = (tag / TAG_STRIDE, tag % TAG_STRIDE);
         let action = usize::try_from(menu)
             .ok()

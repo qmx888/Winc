@@ -653,9 +653,8 @@ impl App {
             return self.new_theme(dark);
         }
         match setting {
-            Setting::Tool(index) => return self.open_tool_editor(index),
+            Setting::Tool(index) => return self.edit_tool_dialog(index),
             Setting::ToolAction(action) => return self.tool_action(action),
-            Setting::ToolField(_) => return self.settings_start_editing(setting),
             Setting::ToolProblem(_) => return,
             _ => {}
         }

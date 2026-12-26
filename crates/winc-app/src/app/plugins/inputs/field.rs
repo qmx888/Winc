@@ -158,7 +158,7 @@ impl PluginInputField {
 }
 
 /// 构建运行时输入字段，优先使用已记住且类型相符的值，无效的已填值直接显示错误。
-pub(in crate::app::plugins) fn input_field(
+pub(in crate::app) fn input_field(
     spec: &Input,
     saved: Option<&BTreeMap<String, Json>>,
     base_dir: Option<&Path>,

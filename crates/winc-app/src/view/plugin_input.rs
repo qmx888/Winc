@@ -521,6 +521,12 @@ fn draw_field_row(
         ui_text(frame, app, row.label.x, row.label, &label, p.text, clip);
     }
 
+    // 工具对话框的浏览按钮显示为「插入变量」。
+    let browse_label = if matches!(dialog.mode, PluginInputMode::ToolEdit(_)) {
+        t!("settings-tools-insert-variable")
+    } else {
+        t!("settings-plugin-input-browse")
+    };
     // 右侧控件，裁剪到包含外环余量的字段视口内部。
     frame.within(clip, |frame| {
         if let PluginFieldKind::Button { label, target } = &field_kind {
@@ -621,7 +627,7 @@ fn draw_field_row(
                             app,
                             frame,
                             browse,
-                            t!("settings-plugin-input-browse"),
+                            browse_label,
                             ButtonRole::Normal,
                             true,
                             hover == Some(PluginInputPart::Browse(index)),

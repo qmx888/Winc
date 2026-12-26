@@ -22,7 +22,6 @@ impl Setting {
                 | Setting::RemoteEnv(_)
                 | Setting::HostServerDir
                 | Setting::HostEnv(_)
-                | Setting::ToolField(_)
         ) || matches!(
             self,
             Setting::PluginValue(
@@ -269,8 +268,7 @@ impl Setting {
             | Setting::RemoteEnv(_)
             | Setting::HostShell
             | Setting::HostServerDir
-            | Setting::HostEnv(_)
-            | Setting::ToolField(_) => SettingControl::Command,
+            | Setting::HostEnv(_) => SettingControl::Command,
             Setting::SkipOnSave
             | Setting::Language
             | Setting::BackgroundImage

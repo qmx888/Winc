@@ -24,10 +24,11 @@ pub(crate) mod paths;
 mod preview;
 mod validate;
 
-pub(super) use field::input_field;
+pub(in crate::app) use field::input_field;
 pub(crate) use field::{PluginFieldKind, PluginInputField};
+pub(in crate::app) use validate::validate_field;
 pub(super) use validate::{
-    flags_json, initial_value, input_default, same_as_initial, validate_field, validate_typed_field,
+    flags_json, initial_value, input_default, same_as_initial, validate_typed_field,
 };
 pub(in crate::app) use validate::{
     format_remembered_value, validate_field_value, validate_json_input, validate_raw,
@@ -65,6 +66,8 @@ pub(crate) enum PluginInputMode {
     Choose(Box<super::sources::PluginChoice>),
     /// 代码插件请用户输入的一个输入框，值为请求的序号。
     Ask(u64),
+    /// 编辑一个外部工具草稿：确认后写回工具配置（对齐 IDEA 的 Create Tool 对话框）。
+    ToolEdit(Box<crate::app::settings::tools::ToolDraft>),
 }
 
 /// 下次打开的插件输入对话框实例编号；同一对话框重建或停靠恢复时保持不变。
@@ -122,6 +125,7 @@ impl PluginInputDialog {
             PluginInputMode::Dialog(_) => t!("settings-plugin-dialog-apply").into(),
             PluginInputMode::Choose(_) => self.choose_label().into(),
             PluginInputMode::Ask(_) => t!("plugin-input-ok").into(),
+            PluginInputMode::ToolEdit(_) => t!("settings-tools-save").into(),
         }
     }
 
@@ -391,7 +395,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn show_plugin_input_dialog(
+    pub(in crate::app) fn show_plugin_input_dialog(
         &mut self,
         plugin_id: String,
         plugin_name: String,
@@ -592,6 +596,11 @@ impl App {
         let project = dialog.project.clone();
         let plugin_id = dialog.plugin_id.clone();
         match dialog.mode {
+            PluginInputMode::ToolEdit(draft) => {
+                self.tool_dialog_submitted(draft, &resolved);
+                self.request_redraw();
+                return;
+            }
             PluginInputMode::Save => {
                 let save = dialog.remember;
                 self.update_state(move |state| {
@@ -695,6 +704,7 @@ impl App {
             PluginInputMode::Dialog(_) | PluginInputMode::Choose(_) | PluginInputMode::Ask(_) => {
                 true
             }
+            PluginInputMode::ToolEdit(_) => true,
         }
     }
 
@@ -724,6 +734,22 @@ impl App {
 
     /// 打开指定路径字段的系统或远端选择器。
     pub(in crate::app) fn browse_plugin_input(&mut self, field_index: usize) {
+        if matches!(
+            self.overlays.plugin_input.as_ref().map(|d| &d.mode),
+            Some(PluginInputMode::ToolEdit(_))
+        ) {
+            // 工具对话框的按钮是「插入变量」：在按钮下方弹出 IDEA 宏菜单。
+            let layout = self.plugin_input_layout();
+            let Some(row) = layout.rows.get(field_index) else {
+                return;
+            };
+            let Some(rect) = row.browse else {
+                return;
+            };
+            self.settings.tools.macro_field = Some(field_index);
+            self.open_context_menu(MenuTarget::ToolVariables, menu_below(rect));
+            return;
+        }
         let Some(dialog) = self.overlays.plugin_input.as_ref() else {
             return;
         };

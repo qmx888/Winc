@@ -21,18 +21,31 @@ impl App {
         let first = (self.contributions())
             .and_then(|all| all.command_ids.get(id)?.first())
             .copied();
-        match first.and_then(|index| self.interface_command_or_need(index, PluginTarget::Active)) {
-            Some(Ok(index)) => {
+        let Some(index) =
+            first.and_then(|index| self.interface_command_or_need(index, PluginTarget::Active))
+        else {
+            // 插件模块关闭时外部工具仍然可用：按工具列表直接运行。
+            if !self.plugins_enabled()
+                && let Some(index) = self
+                    .plugin_commands()
+                    .iter()
+                    .position(|command| command.id == id)
+            {
                 self.run_plugin_command(index);
             }
-            Some(Err((index, need))) => {
+            return;
+        };
+        match index {
+            Ok(index) => {
+                self.run_plugin_command(index);
+            }
+            Err((index, need)) => {
                 let command = &self.plugin_commands()[index];
                 let title = command.command.run.name.as_str();
                 let message = t!("settings-plugin-command-gone", title = title);
                 let reason = need_text(need, command, self.editor.languages());
                 self.notify_optional(NoticeKind::Warning, message, Some(reason), None);
             }
-            None => {}
         }
     }
 

@@ -133,6 +133,27 @@ pub enum MenuButton {
 /// 菜单中的一条命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
+    /// 工具列表右键菜单：编辑（第几行）。
+    ToolEdit(usize),
+    /// 工具列表右键菜单：复制。
+    ToolCopy(usize),
+    /// 工具列表右键菜单：删除。
+    ToolDelete(usize),
+    /// 工具列表右键菜单：禁用或启用；布尔值为是否切换为启用。
+    ToolToggle(usize, bool),
+    /// 工具列表右键菜单：测试运行。
+    ToolTest(usize),
+    /// 工具列表右键菜单：打开配置文件。
+    ToolOpenConfig(usize),
+    /// 工具变量菜单中的一项：第几个变量（见 `winc_layout::variables::ALL`）。
+    ToolVariable(usize),
+    /// 插件模块关闭时的外部工具：完整标识与显示名称（两者随菜单常驻内存）。
+    ExternalTool {
+        /// 工具的完整标识，如 `winc.external-tools.fmt`。
+        id: &'static str,
+        /// 显示名称。
+        name: &'static str,
+    },
     /// 插件页面下拉菜单中的选项序号。
     PageOption(usize),
     /// 插件提供的菜单命令。

@@ -56,9 +56,17 @@ fn plugin_project_menu_items_target_the_project_root() {
     let (entries, at) = plugin_entries(&mut app);
     let at = at.unwrap();
     assert_eq!(entries[at - 1], MenuEntry::Separator);
-    assert_eq!(entries[at + 1], MenuEntry::Separator);
+    // 外部工具单独成组，紧跟插件一项之后。
     assert_eq!(
-        entries[at + 2],
+        entries[at + 1],
+        MenuEntry::Submenu(
+            t!("settings-tools-title").to_owned(),
+            vec![MenuEntry::Item(MenuCommand::PluginContribution(1), true)],
+        )
+    );
+    assert_eq!(entries[at + 2], MenuEntry::Separator);
+    assert_eq!(
+        entries[at + 3],
         MenuEntry::Item(MenuCommand::CloseFolder, true)
     );
     let MenuEntry::Item(command, _) = entries[at] else {

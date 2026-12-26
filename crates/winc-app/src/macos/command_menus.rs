@@ -33,11 +33,19 @@ pub enum CommandMenuKind {
     Help,
 }
 
+/// 命令菜单中的一行：普通命令项或子菜单。
+pub enum CommandMenuItem {
+    /// 一条命令。
+    Item(CommandItem),
+    /// 子菜单：标题与子项，子项不再嵌套。
+    Submenu(String, Vec<CommandItem>),
+}
+
 /// 菜单栏中的一个命令菜单：标题、种类和各项，`None` 是分隔线。
 pub struct CommandMenu {
     pub title: String,
     pub kind: CommandMenuKind,
-    pub items: Vec<Option<CommandItem>>,
+    pub items: Vec<Option<CommandMenuItem>>,
 }
 
 /// 命令菜单项被选中时调用的回调，参数是菜单项的编号；只在主线程上设置和调用。
@@ -293,8 +301,8 @@ pub fn set_command_menus(menus: &[CommandMenu]) {
                 let menu: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
                 let menu: Retained<AnyObject> = msg_send![menu, initWithTitle: &*title];
                 let () = msg_send![&*menu, setDelegate: delegate];
-                for item in &spec.items {
-                    add_item(&menu, item.as_ref(), delegate, &empty);
+                for row in &spec.items {
+                    add_row(&menu, row.as_ref(), delegate, &empty);
                 }
                 if spec.kind == CommandMenuKind::Edit
                     && let Some(palette) = app_menu::character_palette_item()
@@ -322,6 +330,49 @@ pub fn set_command_menus(menus: &[CommandMenu]) {
                 installed.push(heading);
             }
         });
+    }
+}
+
+/// 在 `menu` 末尾加入命令菜单的一行：分隔线、命令项或子菜单。
+///
+/// # Safety
+///
+/// `menu` 必须是有效的 `NSMenu`，`target` 是实现了命令菜单动作的应用委托，`empty` 是空的
+/// `NSString`；只能在主线程调用。
+unsafe fn add_row(
+    menu: &AnyObject,
+    row: Option<&CommandMenuItem>,
+    target: &AnyObject,
+    empty: &AnyObject,
+) {
+    // SAFETY: 由调用方保证参数有效、在主线程；`NSMenu`、`NSMenuItem` 是公开 API，新建的
+    // 子菜单与菜单项加入上一级后由上一级持有。
+    unsafe {
+        let Some(CommandMenuItem::Submenu(title, items)) = row else {
+            let item = row.map(|row| match row {
+                CommandMenuItem::Item(item) => item,
+                CommandMenuItem::Submenu(..) => unreachable!("上面已处理"),
+            });
+            add_item(menu, item, target, empty);
+            return;
+        };
+        let Some(title) = ns_string(title) else {
+            return;
+        };
+        let sub: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
+        let sub: Retained<AnyObject> = msg_send![sub, initWithTitle: &*title];
+        for item in items {
+            add_item(&sub, Some(item), target, empty);
+        }
+        let entry: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSMenuItem), alloc];
+        let entry: Retained<AnyObject> = msg_send![
+            entry,
+            initWithTitle: &*title,
+            action: None::<Sel>,
+            keyEquivalent: empty
+        ];
+        let () = msg_send![&*entry, setSubmenu: &*sub];
+        let () = msg_send![menu, addItem: &*entry];
     }
 }
 

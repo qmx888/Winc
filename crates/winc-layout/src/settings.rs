@@ -590,8 +590,6 @@ pub enum Setting {
     ///
     /// 工具设置页中的第几项工具，参数为列表中的序号。
     Tool(usize),
-    /// 工具编辑页中的一个文本字段。
-    ToolField(ToolField),
     /// 工具设置页中的一个动作按钮。
     ToolAction(ToolAction),
     /// 工具设置页中的一条配置问题，参数为问题序号。

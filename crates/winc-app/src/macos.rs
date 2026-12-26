@@ -31,7 +31,7 @@ pub use app_menu::{
     relocalize_app_menu, suspend_menu_shortcuts,
 };
 pub use command_menus::{
-    CommandItem, CommandMenu, CommandMenuKind, on_command_menus, set_command_menus,
+    CommandItem, CommandMenu, CommandMenuItem, CommandMenuKind, on_command_menus, set_command_menus,
 };
 pub use dialogs::{
     AlertButton, MOD_COMMAND, MenuIcon, MenuItem, MenuPlace, Panel, alert, key_equivalent,

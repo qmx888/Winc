@@ -189,10 +189,7 @@ pub(in crate::app) fn validate_field_value(
 }
 
 /// 校验字段并记下结果与错误文字。
-pub(in crate::app::plugins) fn validate_field(
-    field: &mut PluginInputField,
-    base_dir: Option<&Path>,
-) {
+pub(in crate::app) fn validate_field(field: &mut PluginInputField, base_dir: Option<&Path>) {
     record(field, |field| validate_field_value(field, base_dir));
 }
 

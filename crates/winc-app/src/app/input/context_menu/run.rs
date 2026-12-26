@@ -42,6 +42,12 @@ impl App {
             return;
         }
 
+        // 外部工具不经过插件的运行链路：插件模块关闭时右键菜单里的工具仍可直接运行。
+        if let MenuCommand::ExternalTool { id, .. } = command {
+            self.run_plugin_command_by_id(id);
+            self.request_redraw();
+            return;
+        }
         if command.runs_in_plugins() {
             return self.run_plugin_menu_item(menu, command);
         }
@@ -360,6 +366,25 @@ impl App {
                 }
                 _ => {}
             },
+            MenuTarget::ToolRow(_) => match command {
+                MenuCommand::ToolEdit(i) => self.edit_tool_dialog(i),
+                MenuCommand::ToolCopy(i) => self.copy_tool(i),
+                MenuCommand::ToolDelete(i) => self.delete_tool(i),
+                MenuCommand::ToolToggle(i, enable) => self.toggle_tool(i, enable),
+                MenuCommand::ToolTest(i) => self.test_tool(i),
+                MenuCommand::ToolOpenConfig(i) => self.open_tool_config(Some(i)),
+                _ => {}
+            },
+            MenuTarget::ToolVariables => {
+                if let MenuCommand::ToolVariable(i) = command
+                    && let Some(variable) = winc_layout::variables::get(i)
+                {
+                    let field = self.settings.tools.macro_field.take();
+                    if let Some(field) = field {
+                        self.insert_tool_dialog_variable(field, variable);
+                    }
+                }
+            }
             MenuTarget::SkipOnSave => {
                 if let MenuCommand::SkipOnSave(i) = command
                     && let Some(&language) = self.editor.languages().get(i)

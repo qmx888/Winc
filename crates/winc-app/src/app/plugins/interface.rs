@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use winc_config::plugin::{
-    ButtonIcon, ButtonLocation, KeybindingTarget, MenuLocation, MenuPosition, Platform, Platforms,
-    When, git_host_setting, has_extension, segment_matches,
+    ButtonIcon, ButtonLocation, KeybindingTarget, Menu, MenuLocation, MenuPosition, Platform,
+    Platforms, When, git_host_setting, has_extension, segment_matches,
 };
 use winc_config::{Config, Json};
 
@@ -442,8 +442,33 @@ impl Interface {
             }
         }
         let external = winc_config::external::load_merged_tools(root);
+        // 没有 `menus` 的工具自动出现在所有上下文菜单的「外部工具」组（对齐 IDEA）；
+        // 配置里写了 `menus` 时以它为准。
+        use winc_config::external::ExternalTool;
+        let auto_menus = |tool: &ExternalTool| -> Vec<Menu> {
+            if tool.menus.is_empty() {
+                vec![Menu {
+                    target: KeybindingTarget::Command(format!("winc.external-tools.{}", tool.id)),
+                    locations: vec![
+                        MenuLocation::Editor,
+                        MenuLocation::Selection,
+                        MenuLocation::File,
+                        MenuLocation::Folder,
+                        MenuLocation::Tab,
+                        MenuLocation::Project,
+                    ],
+                    title: None,
+                    icon: None,
+                    position: MenuPosition::End,
+                    when: When::default(),
+                    entry: 0,
+                }]
+            } else {
+                tool.menus.clone()
+            }
+        };
         for tool in external.tools {
-            for menu in &tool.menus {
+            for menu in &auto_menus(&tool) {
                 let Some(target) = Target::resolve(&menu.target, all) else {
                     continue;
                 };
@@ -752,6 +777,11 @@ impl App {
     }
 
     pub(in crate::app) fn add_plugin_menu(&self, menu: &MenuTarget, items: &mut Vec<MenuEntry>) {
+        if self.plugins.is_none() {
+            // 插件模块关闭时外部工具仍然进右键菜单。
+            self.add_external_tool_menu(menu, items);
+            return;
+        }
         let Some(all) = self
             .contributions()
             .filter(|all| !all.interface.menus.is_empty())
@@ -784,13 +814,103 @@ impl App {
                 entries
             }
         };
+        // 外部工具单独成组，收进「外部工具」子菜单（对齐 IDEA 的 External Tools 分组）。
+        let is_tool = |entry: &MenuEntry| {
+            matches!(entry, MenuEntry::Item(MenuCommand::PluginContribution(index), _)
+                if all.interface.menus.get(*index).is_some_and(|e| e.plugin == EXTERNAL_PLUGIN))
+        };
+        let (mut tool_start, start): (Vec<_>, Vec<_>) = start.into_iter().partition(is_tool);
+        let (tool_end, end): (Vec<_>, Vec<_>) = end.into_iter().partition(is_tool);
+        tool_start.extend(tool_end);
+        let tools = (!tool_start.is_empty()).then(|| {
+            vec![MenuEntry::Submenu(
+                t!("settings-tools-title").to_owned(),
+                tool_start,
+            )]
+        });
         // 项目菜单中插件一组位于「关闭」之前，其他菜单中位于末尾。
         let mut at = items.len();
         if matches!(menu, MenuTarget::Project) {
             at = items.iter().position(is_close).unwrap_or(at);
         }
-        insert_group(items, at, group(end));
+        let mut tail = group(end);
+        tail.extend(tools.unwrap_or_default());
+        insert_group(items, at, tail);
         insert_group(items, 0, group(start));
+    }
+
+    /// 插件模块关闭时，把作用于 `menu` 所在位置的外部工具收进「外部工具」组加到 `items` 末尾。
+    fn add_external_tool_menu(&self, menu: &MenuTarget, items: &mut Vec<MenuEntry>) {
+        let mut locations: Vec<MenuLocation> = match menu {
+            MenuTarget::Editor(_) => vec![MenuLocation::Editor],
+            MenuTarget::Project => vec![MenuLocation::Project],
+            MenuTarget::Tab(_) => vec![MenuLocation::Tab],
+            MenuTarget::Tree(Some(path)) if winc_backend::fs::is_dir(path) => {
+                vec![MenuLocation::Folder]
+            }
+            MenuTarget::Tree(_) => vec![MenuLocation::File],
+            _ => return,
+        };
+        // 编辑区菜单在选区非空时还包含选区位置。
+        if locations == [MenuLocation::Editor]
+            && self
+                .editor
+                .active()
+                .is_some_and(|doc| !doc.selection.is_empty())
+        {
+            locations.push(MenuLocation::Selection);
+        }
+        let merged = winc_config::external::load_merged_tools(self.editor.root());
+        let entries: Vec<MenuEntry> = merged
+            .tools
+            .iter()
+            .filter(|tool| {
+                let owned = if tool.menus.is_empty() {
+                    // 没有写 `menus` 的工具自动出现在所有上下文位置。
+                    [
+                        MenuLocation::Editor,
+                        MenuLocation::Selection,
+                        MenuLocation::File,
+                        MenuLocation::Folder,
+                        MenuLocation::Tab,
+                        MenuLocation::Project,
+                    ]
+                    .into_iter()
+                    .collect()
+                } else {
+                    tool.menus
+                        .iter()
+                        .flat_map(|entry| entry.locations.iter().copied())
+                        .collect::<Vec<_>>()
+                };
+                locations.iter().any(|location| owned.contains(location))
+            })
+            .map(|tool| {
+                MenuEntry::Item(
+                    MenuCommand::ExternalTool {
+                        id: Box::leak(format!("winc.external-tools.{}", tool.id).into_boxed_str()),
+                        name: Box::leak(tool.name.clone().into_boxed_str()),
+                    },
+                    true,
+                )
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        // 项目菜单中外部工具一组位于「关闭」之前，其他菜单中位于末尾。
+        let mut at = items.len();
+        if matches!(menu, MenuTarget::Project) {
+            at = items.iter().position(is_close).unwrap_or(at);
+        }
+        insert_group(
+            items,
+            at,
+            vec![MenuEntry::Submenu(
+                t!("settings-tools-title").to_owned(),
+                entries,
+            )],
+        );
     }
 
     /// 返回收起插件菜单项的子菜单标题：各项来自同一个插件时为该插件的名称，否则为「插件」。

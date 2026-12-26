@@ -866,9 +866,7 @@ impl Setting {
             | S::CommunityStatus
             | S::CommunityRetry
             | S::CommunityPlugin(_) => SettingsPage::Plugins,
-            S::Tool(_) | S::ToolField(_) | S::ToolAction(_) | S::ToolProblem(_) => {
-                SettingsPage::Tools
-            }
+            S::Tool(_) | S::ToolAction(_) | S::ToolProblem(_) => SettingsPage::Tools,
             S::GitModule
             | S::TerminalModule
             | S::RemoteModule

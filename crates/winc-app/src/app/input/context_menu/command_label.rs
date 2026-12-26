@@ -18,6 +18,20 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
             let rest = title.split_once(['：', ':']).map(|(_, rest)| rest);
             rest.map_or(title, str::trim_start)
         }
+        MenuCommand::ToolVariable(i) => winc_layout::variables::get(i).unwrap_or(""),
+        MenuCommand::ExternalTool { name, .. } => name,
+        MenuCommand::ToolEdit(_) => t!("settings-tools-edit"),
+        MenuCommand::ToolCopy(_) => t!("settings-tools-copy"),
+        MenuCommand::ToolDelete(_) => t!("settings-tools-delete"),
+        MenuCommand::ToolToggle(_, enable) => {
+            if enable {
+                t!("settings-tools-enable")
+            } else {
+                t!("settings-tools-disable")
+            }
+        }
+        MenuCommand::ToolTest(_) => t!("settings-tools-test"),
+        MenuCommand::ToolOpenConfig(_) => t!("settings-tools-open-config"),
         MenuCommand::NewFile => t!("menu-new-file"),
         MenuCommand::NewFolder => t!("menu-new-folder"),
         MenuCommand::AddFolder => t!("cmd-add-folder"),

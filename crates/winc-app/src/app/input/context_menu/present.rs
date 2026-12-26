@@ -36,6 +36,13 @@ impl App {
             self.open_context_menu(MenuTarget::ThemeFile(dark, index), (x, y));
             return;
         }
+        // 工具设置页的工具行提供编辑、复制等操作菜单。
+        if self.settings.open
+            && let Some(SettingsPart::Action(Setting::Tool(index))) = self.settings_part_at(x, y)
+        {
+            self.open_context_menu(MenuTarget::ToolRow(index), (x, y));
+            return;
+        }
         if !self.settings.open
             && let Some(target) = self.recent_context_target(x, y)
         {
@@ -243,6 +250,28 @@ impl App {
             | MenuTarget::PluginOverflow
             | MenuTarget::PluginCategory
             | MenuTarget::Snippet(_) => self.plugin_choice_menu_entries(&target),
+            MenuTarget::ToolVariables => (0..winc_layout::variables::ALL.len())
+                .map(|i| MenuEntry::Item(MenuCommand::ToolVariable(i), true))
+                .collect(),
+            MenuTarget::ToolRow(index) => {
+                let enabled = self
+                    .settings
+                    .listed
+                    .tools
+                    .get(*index)
+                    .is_some_and(|row| row.enabled);
+                [
+                    MenuCommand::ToolEdit(*index),
+                    MenuCommand::ToolCopy(*index),
+                    MenuCommand::ToolToggle(*index, !enabled),
+                    MenuCommand::ToolTest(*index),
+                    MenuCommand::ToolDelete(*index),
+                    MenuCommand::ToolOpenConfig(*index),
+                ]
+                .into_iter()
+                .map(|command| MenuEntry::Item(command, true))
+                .collect()
+            }
             MenuTarget::ImportTheme => import_theme_menu(&self.settings.theme_sources),
             MenuTarget::SkipOnSave => {
                 skip_menu(self.editor.languages(), &self.settings.listed.format)
@@ -1351,6 +1380,8 @@ impl App {
                 | MenuTarget::Font(_)
                 | MenuTarget::LspServer(..)
                 | MenuTarget::Tool(..)
+                | MenuTarget::ToolVariables
+                | MenuTarget::ToolRow(_)
         );
         // 设置中语言、字体等选项的菜单不窄于弹出它的控件。
         let control = match target {

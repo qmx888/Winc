@@ -63,6 +63,10 @@ pub enum MenuTarget {
     Recent(PathBuf, bool),
     /// 设置的格式化页中格式化工具（修复工具）一组下面的「添加语言…」。
     AddLanguage(Task),
+    /// 工具设置页的「插入变量…」菜单：把选中的 IDEA 宏插入当前编辑的字段。
+    ToolVariables,
+    /// 工具设置页中第几个工具行的右键菜单。
+    ToolRow(usize),
     /// 设置的格式化页中的「排除的语言」。
     SkipOnSave,
     /// 设置的外观页中的「语言」。
