@@ -438,7 +438,13 @@ impl App {
                 };
                 self.notify(NoticeKind::Info, message);
             } else if done.save_run.is_none() {
-                self.flash(t!("settings-plugin-command-done", title = done.title));
+                let message = t!("settings-plugin-command-done", title = done.title);
+                // 外部工具没有可显示的输出时也明确提示完成，不再只闪状态栏。
+                if done.plugin == "winc.external-tools" {
+                    self.notify(NoticeKind::Info, message);
+                } else {
+                    self.flash(message);
+                }
             }
         } else {
             self.apply_plugin_command_effect(done.effect);

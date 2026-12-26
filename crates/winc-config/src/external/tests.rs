@@ -338,3 +338,28 @@ fn saves_project_tools_under_winc_directory() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn args_are_split_on_spaces_with_quotes_like_idea() {
+    assert_eq!(
+        shell_split("-c \"ls -al\""),
+        vec!["-c".to_owned(), "ls -al".to_owned()]
+    );
+    assert_eq!(
+        shell_split("run --flag 'a b' plain"),
+        vec![
+            "run".to_owned(),
+            "--flag".to_owned(),
+            "a b".to_owned(),
+            "plain".to_owned()
+        ]
+    );
+    assert_eq!(shell_join("ls -al"), "'ls -al'");
+    assert_eq!(shell_join("plain"), "plain");
+    // 配置里写成单个带引号的参数，加载后自动拆开（对齐 IDEA 的 Arguments 语义）。
+    let (tools, problems) = parse_tools(
+        Path::new("/tmp/tools.json"),
+        r#"{"tools":[{"id":"t","command":"bash","args":["-c \"ls -al\""]}]}"#,
+    );
+    assert!(problems.is_empty());
+    assert_eq!(tools[0].run.args, ["-c".to_owned(), "ls -al".to_owned()]);
+}

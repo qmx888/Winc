@@ -557,7 +557,7 @@ fn parse_tools_loaded(path: &Path, source: &str) -> LoadedTools {
         match parse_tool_entry(item) {
             Ok(ParsedTool::Enabled(tool)) => {
                 if seen.insert(tool.id.clone()) {
-                    loaded.tools.push(tool);
+                    loaded.tools.push(*tool);
                 } else {
                     loaded.problems.push(ConfigProblem::file(
                         path,
@@ -585,7 +585,7 @@ fn parse_tools_loaded(path: &Path, source: &str) -> LoadedTools {
 }
 
 enum ParsedTool {
-    Enabled(ExternalTool),
+    Enabled(Box<ExternalTool>),
     Disabled(String),
 }
 
@@ -604,7 +604,11 @@ fn parse_tool_entry(value: &Json) -> Result<ParsedTool, String> {
         .and_then(Json::as_str)
         .map_or_else(|| id.to_owned(), str::to_owned);
     let command = required_string(object, "command")?;
-    let args = string_array(object.get("args"), "args")?;
+    // 与 IDEA 一致：参数按空格分词，引号包住含空格的参数；每一行（数组项）先分词再拼接。
+    let args = string_array(object.get("args"), "args")?
+        .iter()
+        .flat_map(|arg| shell_split(arg))
+        .collect();
     let cwd = match object.get("cwd") {
         Some(value) => Some(value.as_str().ok_or("cwd 必须是字符串")?.to_owned()),
         None => None,
@@ -629,7 +633,7 @@ fn parse_tool_entry(value: &Json) -> Result<ParsedTool, String> {
     let menus = parse_menus(object.get("menus"), &command_id)?;
     let keybindings = parse_keybindings(object.get("keybindings"), &command_id, platforms)?;
     let buttons = parse_buttons(object.get("buttons"), &command_id)?;
-    Ok(ParsedTool::Enabled(ExternalTool {
+    Ok(ParsedTool::Enabled(Box::new(ExternalTool {
         id: id.to_owned(),
         name: name.clone(),
         run: RunConfig {
@@ -651,7 +655,7 @@ fn parse_tool_entry(value: &Json) -> Result<ParsedTool, String> {
         menus,
         keybindings,
         buttons,
-    }))
+    })))
 }
 
 fn external_target(value: Option<&Json>, default_id: &str) -> Result<KeybindingTarget, String> {
@@ -668,6 +672,39 @@ fn external_target(value: Option<&Json>, default_id: &str) -> Result<KeybindingT
         format!("winc.external-tools.{command}")
     };
     Ok(KeybindingTarget::Command(id))
+}
+
+/// 按空格把一行参数拆成多个：引号里的空格不拆，引号本身去掉；未闭合的引号按原文收尾。
+pub fn shell_split(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None::<char>;
+    for ch in text.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => word.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            None => word.push(ch),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// [`shell_split`] 的逆操作：含空格或引号的参数用单引号包住，其余原样。
+pub fn shell_join(word: &str) -> String {
+    if word.contains('\'') || (word.chars().all(|ch| !ch.is_whitespace()) && !word.contains('"')) {
+        word.to_owned()
+    } else {
+        format!("'{word}'")
+    }
 }
 
 fn menu_location(name: &str) -> Option<MenuLocation> {

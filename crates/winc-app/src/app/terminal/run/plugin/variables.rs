@@ -132,10 +132,10 @@ fn named_references(text: &str) -> impl Iterator<Item = (&str, Option<(Reference
         offset += before.len();
         let reference = reference.map(|reference| {
             let rest = &text[offset..];
-            let end = if rest.starts_with("${") {
-                rest.find('}').map_or(rest.len(), |end| end + 1)
-            } else if rest.starts_with('$') {
-                rest[1..].find('$').map_or(rest.len(), |end| end + 2)
+            let end = if let Some(rest) = rest.strip_prefix("${") {
+                rest.find('}').map_or(rest.len() + 2, |end| end + 3)
+            } else if let Some(rest) = rest.strip_prefix('$') {
+                rest.find('$').map_or(rest.len() + 1, |end| end + 2)
             } else {
                 rest.len()
             };
