@@ -90,6 +90,10 @@ fn launch_command(
         LaunchFailure::Missing(t!("settings-plugin-code-program-missing", program = ""))
     })?;
     let prog = expand(program, &launch.folder);
+    // Windows 上启动之后安装的程序只出现在系统记录的 `PATH` 中，它也决定插件能找到哪些程序。
+    if cfg!(windows) {
+        shell.refresh_path();
+    }
     let path = program_path(shell, Some(&launch.folder), &prog).map_err(LaunchFailure::Missing)?;
     let mut command = shell.command(&path);
     command
@@ -115,7 +119,7 @@ impl Process {
         &mut self,
         pages: &super::super::pages::PluginPages,
         grants: &[Permission],
-        roots: (Option<&Path>, Option<&Path>),
+        roots: scope::WorkspaceRoots<'_>,
         now: Instant,
     ) -> Option<Instant> {
         for _ in 0..BATCH {
@@ -249,7 +253,7 @@ impl App {
             reopen.push(page.doc);
         }
         self.reset_plugin_pages(plugin, |page| {
-            page.view.near_end = None;
+            page.view.scroll_report = None;
             page.view.reveal = None;
             page.size = SentSize::default();
             PageState::Starting
@@ -411,6 +415,7 @@ impl App {
         let workspace = place::place(root);
         let folders = workspace::folder_list(&self.extra_folders());
         let window = projects::window_number(self.link.key);
+        let appearance = self.code_appearance();
         // 工作区所在主机的连接不正常时，紧接着 `winc/initialize` 告知进程。
         let link = (root.and_then(winc_backend::locate))
             .map(|at| (workspace::Link::of(&at.target), at.target))
@@ -440,6 +445,7 @@ impl App {
                     ("workspace", workspace),
                     ("folders", folders),
                     ("window", window),
+                    ("appearance", appearance.clone()),
                 ]);
                 let hello = messages::notification("winc/initialize", hello);
                 let ready = peer.send(hello)
@@ -453,6 +459,7 @@ impl App {
                 process.peer = Some(peer);
                 process.phase = Phase::Running;
                 process.settings = settings;
+                process.appearance = appearance;
                 process.activity = now;
                 plugins.code.missing_programs.remove(&plugin);
                 let grants = plugins
@@ -466,7 +473,7 @@ impl App {
 
                 if self.plugins.as_ref().is_some_and(|p| {
                     p.active.code.get(&plugin).is_some_and(|c| {
-                        !c.documents.is_empty()
+                        c.follows_any()
                             || p.pages
                                 .of_plugin(&plugin)
                                 .any(|page| page.preview.is_some())
@@ -708,6 +715,8 @@ impl App {
             let target = match request {
                 Request::GetEditor { .. } => self.code_document().map(|doc| doc.id),
                 Request::ApplyEdit(edit) => Some(DocumentId(edit.document)),
+                Request::SetSelection(request) => Some(DocumentId(request.document)),
+                Request::ScrollEditor(request) => Some(DocumentId(request.document)),
                 Request::Language(request) => Some(DocumentId(request.document())),
                 Request::Buffers(request) => self.buffer_target(request),
                 _ => None,
@@ -790,29 +799,7 @@ impl App {
             }
         }
         match inbound {
-            Inbound::Cancel(id) => {
-                self.code_language_cancel(plugin, &id);
-                if let Some(process) = self
-                    .plugins
-                    .as_mut()
-                    .and_then(|p| p.code.running.get_mut(plugin))
-                {
-                    for job in &mut process.jobs {
-                        job.cancel_request(&id);
-                    }
-                    process.diffs.cancel_request(&id);
-                    if process.terminals.cancel(&id) {
-                        let (code, message) = host::cancelled();
-                        process.send(messages::error_response(id.clone(), code, &message), now);
-                    }
-                    if process.asking.as_ref().is_some_and(|a| a.id == id) {
-                        process.asking = None;
-                        let (code, message) = host::cancelled();
-                        process.send(messages::error_response(id, code, &message), now);
-                        self.code_asks_tick();
-                    }
-                }
-            }
+            Inbound::Cancel(id) => self.code_cancel(plugin, id, now),
             Inbound::Render {
                 page,
                 tab,
@@ -879,6 +866,7 @@ impl App {
             }
             Inbound::SetStatus(update) => self.code_set_status(plugin, update),
             Inbound::SetBadge(update) => self.code_set_badge(plugin, update),
+            Inbound::RedrawCanvas { page, tab, id } => self.redraw_canvas(plugin, &page, tab, &id),
             Inbound::PostMessage(post) => self.code_post_message(plugin, post),
             Inbound::WatchSelection(enabled) => self.code_watch_selection(plugin, enabled),
             Inbound::SetFileMarks(update) => self.code_set_file_marks(plugin, update),
@@ -889,6 +877,13 @@ impl App {
                     .is_some_and(|p| receipt.current(&p.code, self.editor.root()))
                 {
                     self.code_set_diagnostics(plugin, update);
+                }
+            }
+            Inbound::SetGhostText(update) => {
+                if (self.plugins.as_ref())
+                    .is_some_and(|p| receipt.current(&p.code, self.editor.root()))
+                {
+                    self.code_set_ghost_text(plugin, update);
                 }
             }
             Inbound::SetColors {
@@ -903,14 +898,14 @@ impl App {
                 file,
                 line,
                 column,
-                text,
+                how,
             } => {
                 if self
                     .plugins
                     .as_ref()
                     .is_some_and(|p| receipt.current(&p.code, self.editor.root()))
                 {
-                    self.code_open_file(plugin, &file, (line, column), text, (received, &receipt));
+                    self.code_open_file(plugin, &file, (line, column), how, (received, &receipt));
                 }
             }
             Inbound::Request { id, method } => {
@@ -931,10 +926,8 @@ impl App {
                 request,
             } => self.code_request(plugin, id, method, request, received, &receipt),
             Inbound::OversizedReply(id, reason) => {
-                self.code_log(
-                    plugin,
-                    &t!("plugin-log-code-invalid", reason = reason.text()),
-                );
+                let text = t!("plugin-log-code-invalid", reason = reason.text());
+                self.code_log(plugin, &text);
                 if self.code_completion_reply(plugin, id, None)
                     || self.code_format_reply(plugin, id, None)
                     || self.view_reply(plugin, id, None)
@@ -1046,14 +1039,14 @@ impl App {
     /// 在编辑器中打开插件 `plugin` 请求的文件 `file`，读好之后跳到 `line` 和 `column`（从 1 起）。
     ///
     /// 本机的相对路径相对于本机的工作区根目录。远端的位置须在本窗口工作区所在、连接可用的主机上。
-    /// `text` 为真时总在文本编辑器中打开，否则按文件树中打开的方式打开：由插件页面打开的文件
-    /// 在页面中打开，不跳到指定的位置。
+    /// `how.text` 为假时按文件树中打开的方式打开：由插件页面打开的文件在页面中打开，不跳到指定的
+    /// 位置。
     pub(super) fn code_open_file(
         &mut self,
         plugin: &str,
         file: &FileRef,
         (line, column): (Option<usize>, Option<usize>),
-        text: bool,
+        how: messages::Opens,
         (received, receipt): (Instant, &workspace::Receipt),
     ) {
         let reached = match file {
@@ -1082,10 +1075,10 @@ impl App {
         if !self.code_allowed(plugin, "winc/openFile", received) {
             return;
         }
-        match self.code_file_root(plugin) {
+        match self.code_file_root_for(plugin, &path) {
             Err((_, reason)) => return self.code_log(plugin, &reason),
             Ok(Some(root)) => {
-                return self.code_open_scoped(plugin, root, path, (line, column), text, bound);
+                return self.code_open_scoped(plugin, root, path, (line, column), how, bound);
             }
             Ok(None) => {}
         }
@@ -1095,16 +1088,15 @@ impl App {
             self.code_log(plugin, &text);
             return;
         }
-        let page = !text
-            && self.open_in_file_page(&path, false, super::super::file_pages::OpenOrigin::Plugin);
-        if !page {
-            if let Some(line) = line {
-                let column = column.unwrap_or(1);
-                self.open_path_then(&path, move |app| app.jump_to(line - 1, column - 1, 0));
-            } else {
-                self.open_text_path(&path);
+        self.code_open_in(plugin, how, |app| {
+            let origin = super::super::file_pages::OpenOrigin::Plugin;
+            if !how.text && app.open_in_file_page(&path, false, origin) {
+                return;
             }
-        }
+            let before = app.code_text_opening(&path, how);
+            app.open_file_text(&path, false, false, None, before.origin());
+            app.code_text_opened(&before, (line, column));
+        });
         self.request_redraw();
     }
 
@@ -1267,6 +1259,7 @@ impl App {
         self.code_active_tick();
         self.code_mode_tick();
         self.code_status_tick();
+        self.code_note_icons_tick();
         let selected = self.code_selection_tick(now);
         let listed = self.code_projects_tick(now);
         let resized = self.page_size_tick(now);
@@ -1352,8 +1345,13 @@ impl App {
                     resume.push(id.clone());
                 }
             }
+            let runs = &self.plugin_runtime.command_runs;
             match process.phase {
-                Phase::Running if process.idle() && !plugins.pages.any_of(id) => {
+                Phase::Running
+                    if process.idle()
+                        && !plugins.pages.any_of(id)
+                        && !runs.has_pending_terminal(id) =>
+                {
                     let idle = process.activity + IDLE_EXIT;
                     if now < idle {
                         due(idle);
@@ -1493,6 +1491,8 @@ impl App {
         if !process.backlog.is_empty() {
             return Some(process.read_ready);
         }
-        (process.idle() && !plugins.pages.any_of(plugin)).then_some(process.activity + IDLE_EXIT)
+        let runs = &self.plugin_runtime.command_runs;
+        (process.idle() && !plugins.pages.any_of(plugin) && !runs.has_pending_terminal(plugin))
+            .then_some(process.activity + IDLE_EXIT)
     }
 }

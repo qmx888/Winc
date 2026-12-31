@@ -64,9 +64,9 @@ impl NavigationOrigin {
             Phase::Pending | Phase::WaitingRoot => match &self.source {
                 OriginSource::Server(key) => found.compatible_origin(key),
                 OriginSource::Root(root) => {
-                    !found.vue
+                    !found.paired
                         && found.server.as_ref().is_ok_and(|own| {
-                            !vue::hosts_plugin(own)
+                            !companion::hosts_plugin(own)
                                 && ToolPlace::of(&own.root).same(&ToolPlace::of(root))
                         })
                 }
@@ -239,11 +239,11 @@ impl Found {
         }
     }
 
-    /// Vue 与加载 Vue 插件的 TypeScript 服务器必须留在同一项目。
+    /// 互相配合的两个服务器必须留在同一项目。
     fn compatible_origin(&self, origin: &ServerKey) -> bool {
-        !self.vue
+        !self.paired
             && self.server.as_ref().is_ok_and(|own| {
-                !vue::hosts_plugin(own)
+                !companion::hosts_plugin(own)
                     // 已验证的来源继续使用自己的项目选项；目标没有选项不代表来源失效。
                     && (own.same_command(origin)
                         || own.project.is_none()
@@ -452,7 +452,7 @@ impl App {
     fn build_lsp_origin(
         &self,
         id: DocumentId,
-        source: LspSource,
+        source: OriginSource,
         only_if_fallback: bool,
     ) -> Option<NavigationOrigin> {
         if !self.lsp_enabled() {
@@ -460,14 +460,13 @@ impl App {
         }
         let doc = self.editor.document(id)?;
         let path = doc.path.as_ref()?;
-        let LspSource(key) = source;
-        if path.starts_with(&key.root) || (!doc.is_pending() && !doc.supports_lsp()) {
+        if path.starts_with(source.root()) || (!doc.is_pending() && !doc.supports_lsp()) {
             return None;
         }
         let opened = self.link.shared.lsp.borrow().project_epoch();
         Some(NavigationOrigin {
             path: path.clone(),
-            source: OriginSource::Server(key),
+            source,
             phase: Phase::Pending,
             opened,
             only_if_fallback,
@@ -480,8 +479,18 @@ impl App {
         if self.lsp.origins.contains_key(&id) {
             return;
         }
-        if let Some(origin) = self.build_lsp_origin(id, source, false) {
+        if let Some(origin) = self.build_lsp_origin(id, OriginSource::Server(source.0), false) {
             self.lsp.origins.insert(id, origin);
+        }
+    }
+
+    /// 插件新打开的标签使用当前项目的语言服务器。根目录内的文件按通常方式关联。
+    pub(in crate::app) fn record_workspace_origin(&mut self, id: DocumentId) {
+        let Some(root) = self.editor.root().map(Path::to_path_buf) else {
+            return;
+        };
+        if let Some(origin) = self.build_lsp_origin(id, OriginSource::Root(root), false) {
+            self.lsp.origins.entry(id).or_insert(origin);
         }
     }
 
@@ -490,7 +499,7 @@ impl App {
         if self.lsp.origins.contains_key(&id) {
             return;
         }
-        let Some(origin) = self.build_lsp_origin(id, source, true) else {
+        let Some(origin) = self.build_lsp_origin(id, OriginSource::Server(source.0), true) else {
             return;
         };
         if let Some(probe) = self.lsp.probes.get(&id) {
@@ -696,6 +705,7 @@ mod tests {
             env: Vec::new(),
             overrides: Vec::new(),
             plugin_env: false,
+            python: None,
             project: None,
         }
     }
@@ -714,6 +724,7 @@ mod tests {
             configured: None,
             plugin: false,
             platform: None,
+            python: None,
             epoch: 0,
             start: false,
             navigated: false,
@@ -722,7 +733,7 @@ mod tests {
             servers: vec![Found {
                 server: Ok(server(root)),
                 project: false,
-                vue: false,
+                paired: false,
                 reuse: None,
                 install: None,
             }],
@@ -748,7 +759,7 @@ mod tests {
         let (mut app, mut target) = pending_navigation();
         target.servers.push(Found {
             server: Err("missing executable".into()),
-            vue: false,
+            paired: false,
             reuse: None,
             project: false,
             install: None,

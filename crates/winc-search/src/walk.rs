@@ -21,9 +21,12 @@ use crate::exclude::{excluded, rules_for};
 /// 在版本库内时 `.gitignore` 只到版本库的根目录为止，与 Git 相同，上级目录的规则不影响版本库。
 /// 不在版本库内时 `.gitignore` 同样生效：下载的源码包也不会列出 `node_modules` 这类目录。
 pub fn walker(dir: &Path) -> WalkBuilder {
+    build_walker(dir, false)
+}
+
+/// 文件树只按名称隐藏点文件，不受系统隐藏属性或忽略规则中的例外影响。
+fn build_walker(dir: &Path, hide_hidden: bool) -> WalkBuilder {
     let mut builder = WalkBuilder::new(dir);
-    // `hidden(false)` 关闭 `ignore` 对以 `.` 开头的名字的过滤：`.github`、`.editorconfig`
-    // 仍然收录，只有排除的条目由 `filter_entry` 跳过。
     let root = dir.to_path_buf();
     let (_, rules) = rules_for(dir);
     builder
@@ -36,6 +39,9 @@ pub fn walker(dir: &Path) -> WalkBuilder {
         .require_git(in_repository(dir))
         .follow_links(true)
         .filter_entry(move |entry| {
+            if hide_hidden && entry.file_name().as_encoded_bytes().starts_with(b".") {
+                return false;
+            }
             let dir = entry.file_type().is_some_and(|kind| kind.is_dir());
             !rules.excludes(entry.path(), dir)
                 && !(dir && entry.path_is_symlink() && is_symlink_cycle(&root, entry.path()))
@@ -213,8 +219,12 @@ pub fn probe(
     layers: Option<usize>,
     cancel: &AtomicBool,
 ) -> Vec<Probe> {
-    // 各目录下收录的名字，同一目录里的多个变化只列一次。
-    let mut listed: HashMap<&str, HashSet<String>> = HashMap::new();
+    // 同一目录只列一次，只检查本批变化中出现过的名字。
+    let wanted: HashSet<_> = paths
+        .iter()
+        .filter_map(|rel| rel.rsplit('/').next())
+        .collect();
+    let mut listed = HashMap::new();
     // 上一个收录的目录：路径排好了序，其下的路径紧随其后。
     let mut gathered: Option<&str> = None;
     let mut found = Vec::with_capacity(paths.len());
@@ -244,7 +254,7 @@ pub fn probe(
         let allowed = rel.is_empty()
             || listed
                 .entry(parent)
-                .or_insert_with(|| listed_names(&root.join(parent)))
+                .or_insert_with(|| listed_names(&root.join(parent), &wanted))
                 .contains(name)
             // 被上级忽略的版本库按自身的规则收录（见 [`nested_repositories`]），排除的除外。
             || is_dir && !excluded(&path, true) && is_repository(&path);
@@ -264,15 +274,32 @@ pub fn probe(
     found
 }
 
-/// 返回目录 `dir` 下收录的直接子项的名字。
-fn listed_names(dir: &Path) -> HashSet<String> {
-    walker(dir)
-        .max_depth(Some(1))
-        .build()
-        .flatten()
-        .filter(|entry| entry.depth() == 1)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect()
+/// 按目录项的实际大小写核对名字，再对命中的项应用遍历时的排除和忽略规则。
+fn listed_names<'a>(dir: &Path, wanted: &HashSet<&'a str>) -> HashSet<&'a str> {
+    let mut found = HashSet::new();
+    let Ok(entries) = winc_backend::fs::read_dir(dir) else {
+        return found;
+    };
+    let (_, rules) = rules_for(dir);
+    let mut matcher = walker(dir).build_matchers().pop();
+    for entry in entries.flatten() {
+        let Some(&name) = entry.name.to_str().and_then(|name| wanted.get(name)) else {
+            continue;
+        };
+        let is_dir = entry.kind.is_dir()
+            || entry.kind.is_symlink() && is_listed_dir(entry.kind, dir, &entry.path());
+        if !rules.excludes_child(dir, name, is_dir)
+            && !matcher
+                .as_mut()
+                .is_some_and(|m| m.matched(name, is_dir).is_ignore())
+        {
+            found.insert(name);
+            if found.len() == wanted.len() {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// 收录 `dir`（相对路径，空串是根目录）下面的文件和遍历过的目录，最多到第 `layers` 层（为
@@ -400,18 +427,31 @@ pub fn descend(path: &Path, dirs: usize, entries: usize) -> (Vec<PathBuf>, bool)
         return (Vec::new(), false);
     }
 
-    let mut walk = walker(path);
-    walk.follow_links(false);
-    walk.sort_by_file_name(|a, b| a.cmp(b));
+    descend_folders([path], false, dirs, entries)
+}
+
+/// 从工作区的各个根目录开始递归展开，共用目录和目录项上限。根目录由用户指定，不受其上级
+/// 目录的忽略规则限制。隐藏点文件时也跳过对应的子树。
+pub fn descend_folders<'a>(
+    folders: impl IntoIterator<Item = &'a Path>,
+    hide_hidden: bool,
+    dirs: usize,
+    entries: usize,
+) -> (Vec<PathBuf>, bool) {
     let (mut found, mut seen) = (Vec::new(), 0);
-    for item in walk.build().filter_map(Result::ok) {
-        seen += 1;
-        let dir = item.file_type().is_some_and(|kind| kind.is_dir());
-        if seen > entries || (dir && found.len() == dirs) {
-            return (found, true);
-        }
-        if dir {
-            found.push(item.into_path());
+    for folder in folders {
+        let mut walk = build_walker(folder, hide_hidden);
+        walk.follow_links(false);
+        walk.sort_by_file_name(|a, b| a.cmp(b));
+        for item in walk.build().filter_map(Result::ok) {
+            seen += 1;
+            let dir = item.file_type().is_some_and(|kind| kind.is_dir());
+            if seen > entries || (dir && found.len() == dirs) {
+                return (found, true);
+            }
+            if dir {
+                found.push(item.into_path());
+            }
         }
     }
     (found, false)

@@ -30,6 +30,7 @@ impl Action {
             Settings => "shezhi sz",
             ExportSettings => "daochushezhi dcsz",
             OpenConfigFile => "dakaiquanjupeizhiwenjian dkqjpzwj",
+            OpenProjectConfigFile => "dakaixiangmupeizhiwenjian dkxmpzwj",
             ImportSettings => "daorushezhi drsz",
             ReleaseNotes => "gengxinrizhi gxrz",
             RecentNotices => "zuijindetishi zjdts",
@@ -84,6 +85,7 @@ impl Action {
             MoveToSplitRight => "yidaoyoucexinchuangge ydycxcg",
             MoveToSplitDown => "yidaoxiafangxinchuangge ydxfxcg",
             MoveToNewWindow => "yidaoxinchuangkou ydxck",
+            CopyToNewWindow => "fuzhidaoxinchuangkou fzdxck",
             MoveToOtherWindow => "yidaoqitachuangkou ydqtck",
             Unsplit => "hebingquanbuchuangge hbqbcg",
             NextPane => "xiayigechuangge xygcg",
@@ -96,6 +98,8 @@ impl Action {
             CopyFileName => "fuzhiwenjianming fzwjm",
             CopyAsPrompt => "fuzhiweitishici fzwtsc",
             CopyReference => "fuzhidaimayinyong fzdmyy",
+            CopyGitWebLink => "fuzhicangkuwangyelianjie fzckwylj",
+            OpenGitWebLink => "zailiulanqizhongdakaicangkuwenjian zllqzdkckwj",
             CopyAbsoluteReference => "fuzhidaimayinyongjueduilujing fzdmyyjdlj",
             RevealInFinder => {
                 if cfg!(target_os = "macos") {
@@ -259,6 +263,7 @@ impl Action {
             Fix => "xiufuwenti xfwt",
             CompareWithClipboard => "yujiantiebanbijiao yjtbbj",
             CompareWithSaved => "yuyibaocundebanbenbijiao yybcdbbbj",
+            CompareOpenTabs => "bijiaoyidakaidebiaoqian bjydkdbq",
             Find => "chazhao cz",
             Replace => "tihuan th",
             FindNext => "chazhaoxiayige czxyg",
@@ -285,9 +290,13 @@ impl Action {
             PreviewSelected => "dakaijiaodianbaoliuzaiwenjianshu dkjdblzwjs",
             FindInFolder => "zaimuluzhongchazhao zmlzcz",
             CollapseAllFolders => "zhediesuoyoumulu zdsyml",
+            ToggleHiddenFiles => "xianshiyincangwenjian xsycwj",
             ToggleSidebar => "xianshihuoyincangcelan xshyccl",
             FocusSidebar => "jujiaodaocelan jjdcl",
-            ShowFiles => "xianshiwenjian xswj",
+            ShowFiles => "xianshihuoyincangwenjian xshycwj",
+            ShowOpenEditors => {
+                "xianshihuoyincangyidakaidebianjiqi xianshihuoyincangyidaka xshycydk"
+            }
             ShowOutline => "xianshihuoyincangdagang xshycdg",
             ToggleProblems => "xianshihuoyincangwentimianban xshycwtmb",
             OpenInBrowser => "zailiulanqizhongdakai zllqzdk",
@@ -418,6 +427,7 @@ impl Action {
             ShowDebugPanel => "xianshitiaoshimianban xstsmb",
             SendHttpRequest => "fasongqingqiu fsqq",
             ClearTerminal => "zhongduanqingchu zdqc qingchu qc",
+            TerminalRecentDirs => "zhongduanzhuandaozuijinshiyongdemulu zdzdzjsydml mulu ml",
             TerminalCopy => "zhongduanfuzhi zdfz fuzhi fz",
             TerminalPaste => "zhongduanzhantie zdzt zhantie zt",
             NewTerminal => "xinjianzhongduan xjzd",

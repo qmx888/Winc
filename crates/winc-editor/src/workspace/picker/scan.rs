@@ -30,10 +30,11 @@ fn with_parts(
     let mut paths: Packed = main.paths.iter().collect();
     let mut dirs: Vec<String> = main.dirs.iter().map(str::to_owned).collect();
     let mut scratch = String::new();
-    let mut failed = main.failed;
+    let (mut failed, mut truncated) = (main.failed, main.truncated);
     for (label, folder) in parts {
         let part = collect(folder, limit.saturating_sub(paths.len()), cancel);
         failed |= part.failed;
+        truncated |= part.truncated;
         dirs.push(label.clone());
         dirs.extend(part.dirs.iter().map(|dir| format!("{label}/{dir}")));
         for path in part.paths.iter() {
@@ -46,6 +47,7 @@ fn with_parts(
     }
     let mut table = Files::sorted(&paths, limit);
     table.layers = main.layers;
+    table.truncated |= truncated;
     table.failed = failed;
     table.dirs = DirSet::new(dirs.iter().map(String::as_str));
     table
@@ -116,6 +118,7 @@ pub(super) fn collect(root: &Path, limit: usize, cancel: &AtomicBool) -> Files {
 
     let mut table = Files::sorted(&files, limit);
     table.layers = layers;
+    table.truncated |= layers.is_some();
     table.dirs = DirSet::new(dirs.iter());
     let parts: Vec<(String, PathBuf)> = (nested.into_iter())
         .map(|rel| {
@@ -190,7 +193,7 @@ fn list(
 /// 一次后台更新的结果：新的文件表（不需要变化时为 `None`），以及确认已不存在的路径（相对路径，
 /// 以 `/` 分隔），调用方据此清理别处记着的这些文件。
 pub(super) struct Patched {
-    pub(super) files: Option<Files>,
+    pub(super) files: Option<Arc<Files>>,
     pub(super) missing: Vec<String>,
 }
 
@@ -211,7 +214,7 @@ pub(super) fn patch(
 ) -> Option<Patched> {
     let whole = |cancel| {
         Some(Patched {
-            files: Some(collect_all(root, extra, MAX_FILES, cancel)),
+            files: Some(Arc::new(collect_all(root, extra, MAX_FILES, cancel))),
             missing: Vec::new(),
         })
     };
@@ -316,7 +319,7 @@ pub(super) fn patch(
         return whole(cancel);
     }
     Some(Patched {
-        files: Some(files),
+        files: Some(Arc::new(files)),
         missing,
     })
 }
@@ -367,6 +370,7 @@ fn merge(
     // 按上限预留，建好后去掉多余的容量：新表会一直留着，不能带着去掉的路径和扩容的余量。
     let mut files = Files {
         layers: base.layers,
+        truncated: base.truncated,
         failed: base.failed,
         dirs: DirSet::new(
             base.dirs
@@ -429,6 +433,14 @@ pub(super) fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// 记下失败。
 fn collect_remote(root: &Path, limit: usize, cancel: &AtomicBool) -> Files {
     let listed = probe_remote(root, &[String::new()], None, Some(limit), cancel);
+    remote_table(listed, limit, cancel)
+}
+
+pub(super) fn remote_table(
+    listed: Option<(Vec<Probe>, Option<usize>)>,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Files {
     let listed = listed.and_then(|(mut found, layers)| Some((found.pop()?, layers)));
     let Some((Probe::Dir { files, dirs }, layers)) = listed else {
         return Files {
@@ -439,6 +451,7 @@ fn collect_remote(root: &Path, limit: usize, cancel: &AtomicBool) -> Files {
     let files: Packed = files.iter().map(String::as_str).collect();
     let mut table = Files::sorted(&files, limit);
     table.layers = layers;
+    table.truncated |= layers.is_some();
     table.dirs = DirSet::new(dirs.iter().map(String::as_str));
     table
 }

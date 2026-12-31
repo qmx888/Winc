@@ -4,7 +4,12 @@
 use super::*;
 
 /// 按变化的路径更新文件表，返回新表；表不需要变化时返回 `None`。
-fn updated(root: &Path, base: &Files, paths: &[PathBuf], cancel: &AtomicBool) -> Option<Files> {
+fn updated(
+    root: &Path,
+    base: &Files,
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Option<Arc<Files>> {
     patch(root, &[], base, paths, cancel)
         .expect("本机的目录总能查看")
         .files
@@ -298,6 +303,21 @@ fn file_index_follows_symlinked_directories_and_skips_cycles() {
 }
 
 #[test]
+fn remote_history_resolves_same_named_files_without_a_directory_request() {
+    let target = winc_backend::Target::new("history-roots").unwrap();
+    let root = winc_backend::virtual_path(&target, b"/project/app");
+    let extra = winc_backend::virtual_path(&target, b"/libraries/src");
+    let files = [root.join("src/main.rs"), extra.join("main.rs")];
+    let mut index = FileIndex::default();
+    index.prepare_history(&root, &[extra]);
+    let hits = index.search_among("", files.iter().map(PathBuf::as_path));
+    assert_eq!(hits.len(), 2);
+    for (hit, file) in hits.into_iter().zip(files) {
+        assert_eq!(index.absolute(hit), Some(file));
+    }
+}
+
+#[test]
 fn extra_folder_changes_patch_incrementally_and_rescan_defers_when_idle() {
     let root = crate::test_util::scratch("index-extra-root");
     let extra = crate::test_util::scratch("index-extra-dir");
@@ -356,6 +376,42 @@ fn extra_folder_changes_patch_incrementally_and_rescan_defers_when_idle() {
     );
     assert!(deferred);
     assert!(index.is_ready());
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&extra);
+}
+
+/// 索引超限状态：未超限时为假；第 1 层超限、按层截断、附加目录超限及增量更新后均准确标记。
+#[test]
+fn truncated_tracks_limit_across_collection_parts_and_patches() {
+    let root = crate::test_util::scratch("index-truncated-root");
+    let extra = crate::test_util::scratch("index-truncated-extra");
+    for path in ["a.rs", "b.rs", "sub/c.rs", "sub/d.rs"] {
+        write(&root, path);
+    }
+    for path in ["e.rs", "f.rs"] {
+        write(&extra, path);
+    }
+    let cancel = AtomicBool::new(false);
+
+    // 未超限。
+    let full = collect(&root, 4, &cancel);
+    assert!(!full.truncated && full.layers.is_none());
+
+    // 第 1 层本身超过上限且无子目录：`layers` 为 `None`，仍标记截断。
+    let shallow = collect(&extra, 1, &cancel);
+    assert!(shallow.truncated && shallow.layers.is_none() && shallow.len() == 1);
+
+    // 第 2 层超限按层截断：增量更新保留截断标记。
+    let layered = collect(&root, 3, &cancel);
+    assert!(layered.truncated && layered.layers == Some(1) && layered.len() == 2);
+    write(&root, "z.rs");
+    let patched = updated(&root, &layered, &[root.join("z.rs")], &cancel).unwrap();
+    assert!(patched.truncated && patched.layers == Some(1));
+
+    // 主目录未超限，但附加目录使总数超限。
+    let combined = collect_all(&root, &[("extra".to_owned(), extra.clone())], 5, &cancel);
+    assert!(combined.truncated);
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&extra);

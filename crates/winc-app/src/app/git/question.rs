@@ -192,8 +192,8 @@ impl QuestionView {
         let input = |label, placeholder| QuestionInput { label, placeholder };
         QuestionView {
             title: t!("workspace-remote-dialog-title").to_owned(),
-            message: None,
-            message_lines: 0,
+            message: Some(t!("workspace-remote-dialog-hint").to_owned()),
+            message_lines: 1,
             values: Vec::new(),
             inputs: vec![
                 input(
@@ -212,11 +212,16 @@ impl QuestionView {
     }
 
     /// 返回 `prompt` 对应的对话框内容；`origin` 是提出请求的远端主机，排在只读信息的第一行。
+    /// `editable_account` 为真时将 SSH 登录账户渲染为可编辑输入框。
     ///
     /// 远端主机上的命令提出的请求，答复会发到那台主机；提示的文字也由它给出，可以写成任何
     /// 样子。标明主机，用户才知道输入的内容交给了谁。
-    pub(crate) fn of(prompt: &Prompt, origin: Option<&str>) -> QuestionView {
-        let mut view = Self::of_prompt(prompt);
+    pub(crate) fn of(
+        prompt: &Prompt,
+        origin: Option<&str>,
+        editable_account: bool,
+    ) -> QuestionView {
+        let mut view = Self::of_prompt(prompt, editable_account);
         if let Some(host) = origin {
             let from = QuestionValue {
                 label: t!("git-question-origin"),
@@ -229,7 +234,7 @@ impl QuestionView {
     }
 
     /// 返回 `prompt` 本身对应的对话框内容。
-    fn of_prompt(prompt: &Prompt) -> QuestionView {
+    fn of_prompt(prompt: &Prompt, editable_account: bool) -> QuestionView {
         let value = |label, text: &str| QuestionValue {
             label,
             text: text.to_owned(),
@@ -266,6 +271,11 @@ impl QuestionView {
                     .chain([value(t!("git-question-server"), server)])
                     .collect(),
                 inputs: vec![password],
+                ..base
+            },
+            Prompt::SshPassword { account, host } if editable_account => QuestionView {
+                title: t!("git-question-sign-in", host = host.as_str()),
+                inputs: vec![input(t!("git-question-account")), password],
                 ..base
             },
             Prompt::SshPassword { account, host } => QuestionView {
@@ -428,7 +438,17 @@ impl App {
             dialog.running = None;
         }
         self.close_form_dialog();
+        let editable_account = asker == Asker::Remote
+            && matches!(prompt, Prompt::SshPassword { .. })
+            && self
+                .remote_connecting_target()
+                .is_some_and(|target| target.ssh_target().is_some());
         let (name, focus) = match &prompt {
+            Prompt::SshPassword { account, .. } if editable_account => {
+                let mut field = TextField::default();
+                field.insert(account);
+                (field, DialogPart::Second)
+            }
             Prompt::Username { .. } => (TextField::default(), DialogPart::Branch),
             Prompt::Other {
                 input: InputKind::Visible,
@@ -453,7 +473,11 @@ impl App {
                 .map(|at| at.target.as_str().to_owned()),
             Asker::Remote => None,
         };
-        self.show_form_dialog(FormKind::Question(prompt, origin), name, focus);
+        self.show_form_dialog(
+            FormKind::Question(prompt, origin, editable_account),
+            name,
+            focus,
+        );
         // 「记住密码」借用 `checkout` 一项：HTTP(S) 密码默认勾选，SSH 登录密码见 `checked`。
         if let Some(dialog) = &mut self.overlays.form_dialog {
             dialog.checkout = offered && checked;
@@ -474,9 +498,41 @@ impl App {
         let Some(dialog) = &mut self.overlays.form_dialog else {
             return;
         };
-        let FormKind::Question(prompt, _) = &dialog.kind else {
+        let FormKind::Question(prompt, _, editable_account) = &dialog.kind else {
             return;
         };
+        if *editable_account && let Prompt::SshPassword { account, host } = prompt {
+            if dialog.focus == DialogPart::Branch && dialog.second.text().is_empty() {
+                dialog.focus = DialogPart::Second;
+                self.request_redraw();
+                return;
+            }
+            let new_account = dialog.name.text().trim().to_owned();
+            let password = dialog.second.text().replace(['\r', '\n'], "");
+            let chosen = self.git.branch.remember.is_some() && dialog.checkout;
+            if new_account != *account {
+                let prompt_host = host.clone();
+                self.git.branch.remember = None;
+                let _ = self.git.branch.asking.take();
+                self.close_form_dialog();
+                self.reconnect_remote_as_user(&new_account, &prompt_host, password, chosen);
+                return;
+            }
+            let login = format!("{account}@{host}");
+            if let Some(flag) = self.git.branch.remember.take() {
+                flag.store(dialog.checkout, Ordering::Relaxed);
+            }
+            self.keep_remote_password(login, &password, chosen);
+            let asker = self.git.branch.asking.take().map(|(asker, reply)| {
+                let _ = reply.send(password);
+                asker
+            });
+            self.close_form_dialog();
+            if asker == Some(Asker::Remote) {
+                self.restore_connect_dialog();
+            }
+            return;
+        }
         let answer = if prompt.is_confirmation() {
             CONFIRMED.to_owned()
         } else {
@@ -580,6 +636,7 @@ impl App {
 
     /// 在只读标签中显示 Git 的输出记录；标签开着时内容实时更新（[`App::refresh_git_output`]）。
     pub(in crate::app) fn show_git_output(&mut self) {
+        self.git.output_ready.store(true, Ordering::Relaxed);
         let (text, written) = winc_editor::git::output_snapshot();
         let shown = if text.is_empty() {
             t!("git-output-empty").to_owned()
@@ -597,13 +654,25 @@ impl App {
         self.request_redraw();
     }
 
-    /// 让 Git 输出的新内容送到本窗口：记录每写入一次就向事件循环发一个事件，窗口关闭后不再发。
+    /// 只通知打开了输出标签的窗口，界面读取记录前的多次写入共用一个事件。
     ///
     /// 测试中没有事件循环，不登记；测试直接调用 [`App::refresh_git_output`]。
     pub(crate) fn watch_git_output(&self) {
         if let Some(proxy) = self.link.proxy.clone() {
-            winc_editor::git::on_output(move || proxy.send_event(UserEvent::GitOutput).is_ok());
+            let ready = std::sync::Arc::downgrade(&self.git.output_ready);
+            winc_editor::git::on_output(move || {
+                ready.upgrade().is_some_and(|ready| {
+                    !ready.swap(false, Ordering::Relaxed)
+                        || proxy.send_event(UserEvent::GitOutput).is_ok()
+                })
+            });
         }
+    }
+
+    /// 输出标签关闭或转为普通文档后停止接收通知。
+    pub(super) fn stop_git_output(&mut self) {
+        self.git.output_ready.store(false, Ordering::Relaxed);
+        self.git.output_shown = None;
     }
 
     /// Git 输出的标签开着时，把新写入的内容接在末尾：命令一开始、输出每到一行都看得到，不用关掉
@@ -614,6 +683,7 @@ impl App {
         let Some((id, previous)) = self.git.output_shown else {
             return;
         };
+        self.git.output_ready.store(true, Ordering::Relaxed);
         let title = t!("git-output-title");
         // 标签里是「暂无输出」的说明，或者接不上（最早的内容已被丢弃）：整篇换掉。
         let (more, text, written) = match winc_editor::git::output_since(previous) {
@@ -630,7 +700,7 @@ impl App {
             .editor
             .refresh_output_at(id, title, more.as_deref(), &text)
         {
-            self.git.output_shown = None;
+            self.stop_git_output();
             return;
         }
         self.git.output_shown = Some((id, written));

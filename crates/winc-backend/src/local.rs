@@ -16,6 +16,8 @@ mod pipe;
 #[cfg(windows)]
 pub use pipe::PipeStop;
 
+mod space;
+pub use space::volume_space;
 mod desktop;
 pub(crate) use desktop::is_desktop;
 mod environment;
@@ -37,6 +39,26 @@ pub(crate) fn is_held_open(error: &std::io::Error) -> bool {
         || is_sharing_violation(error)
 }
 
+/// 原地写入 `file` 之前截断它。
+///
+/// Windows 上其他程序锁住的内容不能写入，却会被截断，因此先确认能锁住整个文件。锁随即放开，其他
+/// 程序在写入期间仍可读取。文件系统不支持锁时照常截断。
+///
+/// # Errors
+///
+/// 其他程序锁住了文件的一部分，或截断失败时返回对应的 `std::io::Error`，文件内容不变。
+pub fn truncate_for_overwrite(file: &std::fs::File) -> std::io::Result<()> {
+    if cfg!(windows) {
+        if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+            /// 其他程序锁住了文件的一部分（`ERROR_LOCK_VIOLATION`）。
+            const LOCK_VIOLATION: i32 = 33;
+            return Err(std::io::Error::from_raw_os_error(LOCK_VIOLATION));
+        }
+        let _ = file.unlock();
+    }
+    file.set_len(0)
+}
+
 /// 把写好的临时文件 `temp` 改名为 `path`，替换原有的文件。
 ///
 /// Windows 上目标正被打开时直接改名会报拒绝访问：先每隔几毫秒重试，累计约一秒；文件一直被
@@ -46,11 +68,18 @@ pub(crate) fn is_held_open(error: &std::io::Error) -> bool {
 ///
 /// 改名失败（Windows 上重试和移开都不行）时返回对应的 `std::io::Error`。
 pub fn replace_file(temp: &Path, path: &Path) -> std::io::Result<()> {
-    replace_file_within(temp, path, 20)
+    replace_file_within(temp, path, 20, true, || Ok(()))
 }
 
 /// 同 [`replace_file`]，最多重试 `limit` 次，第 n 次之前等待 5n 毫秒。
-pub(crate) fn replace_file_within(temp: &Path, path: &Path, limit: u64) -> std::io::Result<()> {
+/// 等待期间其他程序可能写入文件。每次重试和移开原件前都要复核目标，受限写入禁止移开原件。
+pub(crate) fn replace_file_within(
+    temp: &Path,
+    path: &Path,
+    limit: u64,
+    allow_aside: bool,
+    mut recheck: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::rename(temp, path) {
@@ -60,13 +89,15 @@ pub(crate) fn replace_file_within(temp: &Path, path: &Path, limit: u64) -> std::
                 }
                 if tries >= limit {
                     // 被打开的是 `temp`，移开目标不能解决。
-                    if is_sharing_violation(&e) {
+                    if !allow_aside || is_sharing_violation(&e) {
                         return Err(e);
                     }
-                    return replace_aside(temp, path).map_err(|_| e);
+                    recheck()?;
+                    return replace_aside(temp, path);
                 }
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(5 * tries));
+                recheck()?;
             }
             result => return result,
         }
@@ -88,8 +119,9 @@ fn replace_aside(temp: &Path, path: &Path) -> std::io::Result<()> {
         .map_or(0, |d| d.as_nanos());
     let aside = dir.join(format!(".{name}.{}-{stamp}.old", std::process::id()));
     std::fs::rename(path, &aside)?;
-    if let Err(e) = std::fs::rename(temp, path) {
-        let _ = std::fs::rename(&aside, path);
+    if let Err(e) = publish_new_file(temp, path) {
+        // 移开后出现的新文件不能被新内容或回滚覆盖。
+        let _ = publish_new_file(&aside, path);
         return Err(e);
     }
     remove_held(&aside);

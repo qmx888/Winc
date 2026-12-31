@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use winc_editor::DocumentId;
 use winc_editor::git::{Branch, BranchDeleted, Carried, Git, Operation, Remote, Stash};
 use winc_i18n::t;
 
@@ -20,6 +21,7 @@ use super::worktree::RemoveCheck;
 use crate::app::NoticeKind;
 use crate::app::animation::{Clock, TREE_ANIMATION};
 use crate::app::input::context_menu::{MenuCommand, MenuEntry};
+use crate::app::lifecycle::notice::NoticeAction;
 use crate::app::{AlertButton, App, UserEvent};
 use crate::askpass::{Listener, Question};
 
@@ -40,6 +42,8 @@ pub enum BranchOp {
     Rename,
     /// 收藏或取消收藏分支（按仓库持久化保存，并在分组内置顶）。
     ToggleFavorite,
+    /// 在 Git 提交图中将此分支固定到最左侧（或取消固定），按仓库持久化保存。
+    ToggleLogTrunk,
     /// 把分支名复制到剪贴板；当前分支和远程分支同样可用。
     CopyName,
     /// 删除本地或远程跟踪分支（先确认；本地未合并的再确认一次才强制删除）。
@@ -70,6 +74,7 @@ impl BranchOp {
         &[BranchOp::Merge, BranchOp::Rebase],
         &[
             BranchOp::ToggleFavorite,
+            BranchOp::ToggleLogTrunk,
             BranchOp::Rename,
             BranchOp::CopyName,
             BranchOp::Delete,
@@ -85,6 +90,7 @@ impl BranchOp {
             BranchOp::Merge => t!("git-branch-merge-into-current"),
             BranchOp::Rebase => t!("git-branch-rebase-current-onto"),
             BranchOp::ToggleFavorite => t!("git-branch-favorite"),
+            BranchOp::ToggleLogTrunk => t!("git-branch-pin-trunk"),
             BranchOp::Rename => t!("git-branch-rename"),
             BranchOp::CopyName => t!("git-branch-copy-name"),
             BranchOp::Delete => t!("git-branch-delete"),
@@ -191,6 +197,8 @@ impl StashOp {
 pub(super) enum Then {
     /// 没有了：说一声做完了。
     Nothing,
+    /// 推送结果提供 Git 输出入口，便于查看远端返回的评审链接等信息。
+    Pushed,
     /// 工作树变了：重新取工作树列表。
     Refresh,
     /// 克隆了仓库：重新取列表，打开它，`true` 是在新窗口打开。
@@ -208,6 +216,8 @@ pub(super) enum Then {
     /// 同步需要强制推送：确认以后推送（[`App::confirm_force_push`]），不说做完了；内容是上游将被
     /// 替换的提交数。随结果交回的说明不为空时是没有推送成功的其他仓库。
     ConfirmForcePush(usize),
+    /// 推送被拒绝，选择拉取的方式（[`App::choose_pull_mode`]）。随结果交回的是推送失败的原因。
+    ChoosePull(Arc<winc_editor::git::RejectedPush>),
     /// 操作已完成，但有需要用户处理的情况：显示这条提示，不说做完了。
     Warn(String),
     /// 要删除的分支未完全合并：确认以后强制删除（[`App::confirm_force_delete_branch`]），不说
@@ -215,6 +225,8 @@ pub(super) enum Then {
     ConfirmForceDelete(String, bool),
     /// 重命名分支完成：把收藏记录从旧分支名迁移到新分支名。
     RenamedBranch(String, String),
+    /// 冲突解决后按操作开始时的文档标识、版本和路径同步标签，并刷新所属仓库状态。
+    ResolvedConflicts(PathBuf, Vec<(DocumentId, u64, PathBuf)>),
 }
 
 /// 一次操作的结果。
@@ -395,6 +407,7 @@ pub(crate) fn branch_ops(
                         | BranchOp::Pull
                         | BranchOp::Push
                         | BranchOp::ToggleFavorite
+                        | BranchOp::ToggleLogTrunk
                         | BranchOp::Rename
                         | BranchOp::CopyName
                 ),
@@ -420,6 +433,7 @@ pub(crate) fn branch_ops(
                     BranchOp::Delete => !busy && !elsewhere && !gone,
                     // 复制名字与收藏不改仓库，忙的时候也能点。
                     BranchOp::ToggleFavorite
+                    | BranchOp::ToggleLogTrunk
                     | BranchOp::CopyName
                     | BranchOp::OpenInBrowser
                     | BranchOp::CopyWebLink => true,
@@ -710,6 +724,9 @@ impl App {
             BranchOp::ToggleFavorite => {
                 self.toggle_favorite_branch_key(branch.remote, branch.name);
             }
+            BranchOp::ToggleLogTrunk => {
+                self.toggle_log_trunk_key(branch.remote, branch.name);
+            }
             BranchOp::Rename => self.open_rename_prompt(name),
             BranchOp::CopyName => {
                 self.flash(t!("git-branch-copied", name = name.as_str()));
@@ -751,10 +768,14 @@ impl App {
         self.git_operate(
             t!("git-op-checkout", name = local.as_str()),
             move |git, root| {
-                let stashed = stash_changes(git, root, &message)?;
+                let (stashed, pushed) = stash_changes(git, root, &message);
+                pushed.map_err(|error| match stashed {
+                    Some(_) => t!("git-switch-failed-stashed", error = error),
+                    None => error,
+                })?;
                 run_switch(git, root, &branch.name, &local, track).map_err(|error| {
-                    if stashed {
-                        restored_error(git, root, &error)
+                    if let Some(oid) = stashed {
+                        restored_error(git, root, &oid, &error)
                     } else {
                         error
                     }
@@ -774,14 +795,19 @@ impl App {
             let Err(refused) = run_switch(git, root, &branch.name, &local, track) else {
                 return Ok((String::new(), Then::Nothing));
             };
-            // 储藏失败（例如合并未完成）或没有可储藏的内容时，报告的仍是切换失败的原因。
-            if !stash_changes(git, root, &message).unwrap_or(false) {
+            // 没有生成储藏（例如合并未完成、没有可储藏的内容）时，报告的仍是切换失败的原因。
+            let (stashed, pushed) = stash_changes(git, root, &message);
+            let Some(oid) = stashed else {
                 return Err(refused);
-            }
+            };
+            pushed.map_err(|error| t!("git-switch-failed-stashed", error = error))?;
             run_switch(git, root, &branch.name, &local, track)
-                .map_err(|error| restored_error(git, root, &error))?;
-            let Err(error) = git.restore_stash(root) else {
-                return Ok((String::new(), Then::Nothing));
+                .map_err(|error| restored_error(git, root, &oid, &error))?;
+            let error = match git.restore_stash(root, &oid) {
+                Ok(warning) => {
+                    return Ok((String::new(), warning.map_or(Then::Nothing, Then::Warn)));
+                }
+                Err(error) => error,
             };
             // 恢复失败不一定有冲突：未跟踪的文件在新分支上已存在时，git 不写冲突标记。
             let conflicted = git.has_unmerged(root);
@@ -1239,7 +1265,11 @@ impl App {
             if stale || self.git.root != done.root {
                 let root = done.root.unwrap_or_default();
                 let name = winc_editor::display_name(&root);
-                match done.result {
+                let result = match done.result {
+                    Ok((error, Then::ChoosePull(_))) => Err(error),
+                    result => result,
+                };
+                match result {
                     Ok((warning, Then::ConfirmForcePush(_))) => self.warn_unpushed(warning),
                     Ok((
                         _,
@@ -1282,6 +1312,7 @@ impl App {
             match done.result {
                 Ok((_, Then::ConfirmRemove(check))) => self.confirm_remove_worktree(check),
                 Ok((warning, Then::ConfirmForcePush(n))) => self.confirm_force_push(n, warning),
+                Ok((error, Then::ChoosePull(push))) => self.choose_pull_mode(push, error),
                 Ok((_, Then::Warn(warning))) => self.notify(NoticeKind::Warning, warning),
                 Ok((_, Then::RebasePlan(plan))) => self.open_rebase_dialog(*plan),
                 Ok((_, Then::History(loaded))) => self.history_loaded(*loaded),
@@ -1289,14 +1320,19 @@ impl App {
                     self.confirm_force_delete_branch(name, also_remote)
                 }
                 Ok((summary, then)) => {
-                    if summary.is_empty() {
-                        self.flash(t!("git-op-done", what = done.what));
+                    let message = if summary.is_empty() {
+                        t!("git-op-done", what = done.what)
                     } else {
-                        let what = done.what;
-                        self.flash(t!("git-op-done-summary", what = what, summary = summary));
+                        t!("git-op-done-summary", what = done.what, summary = summary)
+                    };
+                    if matches!(then, Then::Pushed) {
+                        self.notify_with(NoticeKind::Done, message, NoticeAction::GitOutput);
+                    } else {
+                        self.flash(message);
                     }
                     if let Then::RenamedBranch(old, new) = &then {
                         self.rename_favorite_branch(old, new);
+                        self.rename_log_trunk_branch(old, new);
                     }
                     self.worktree_done(then);
                     // 只更新帧间隔：对勾是操作结果，动态效果关闭时也要显示。
@@ -1327,14 +1363,21 @@ fn stash_args(message: &str) -> [&str; 5] {
     ["stash", "push", "--include-untracked", "--message", message]
 }
 
-/// 储藏工作区和暂存区里的改动（含未跟踪的文件），返回是否新建了储藏。
+/// 储藏工作区和暂存区里的改动（含未跟踪的文件），返回新储藏的提交号和 `stash push` 的结果。
 ///
-/// 没有可储藏的内容时 `stash push` 同样成功，因此比较储藏的顶端：没有新建储藏时，调用方不能
-/// 执行 `stash pop`，否则恢复的是无关的旧储藏。
-fn stash_changes(git: &Git, root: &Path, message: &str) -> Result<bool, String> {
+/// 没有可储藏的内容时 `stash push` 同样成功，储藏顶端不变时不恢复。写入储藏之后清理工作区失败时
+/// 既有新储藏，也有错误。
+fn stash_changes(
+    git: &Git,
+    root: &Path,
+    message: &str,
+) -> (Option<String>, Result<String, String>) {
     let before = git.stash_tip(root);
-    git.operate(root, &stash_args(message))?;
-    Ok(git.stash_tip(root) != before)
+    let pushed = git.operate(root, &stash_args(message));
+    let stashed = git
+        .stash_tip(root)
+        .filter(|oid| Some(oid) != before.as_ref());
+    (stashed, pushed)
 }
 
 /// 切换到本地分支 `local`；`track` 时新建跟踪远程分支 `name` 的本地分支。远程分支写作
@@ -1377,9 +1420,10 @@ pub(super) fn keep_changes<T>(
 }
 
 /// 切换失败后恢复储藏，返回写明更改位置的错误。
-fn restored_error(git: &Git, root: &Path, error: &str) -> String {
-    match git.restore_stash(root) {
-        Ok(_) => t!("git-switch-failed-restored", error = error),
+fn restored_error(git: &Git, root: &Path, oid: &str, error: &str) -> String {
+    match git.restore_stash(root, oid) {
+        Ok(None) => t!("git-switch-failed-restored", error = error),
+        Ok(Some(warning)) => format!("{error}\n{warning}"),
         Err(_) => t!("git-switch-failed-stashed", error = error),
     }
 }

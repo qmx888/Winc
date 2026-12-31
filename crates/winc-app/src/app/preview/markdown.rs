@@ -74,12 +74,13 @@ enum Done {
     ),
     /// docx、EPUB 文档、所依据的文档版本、转换并解析的结果或失败的原因。
     Converted(DocumentId, u64, Result<Converted, String>),
-    /// 图片（解析后的本地路径）、读取结果。
-    Loaded(PathBuf, Result<Arc<Picture>, String>),
-    /// 图片、按显示大小（物理像素）绘制的像素。
-    Drawn(PathBuf, Arc<Pixels>),
-    /// 图片、未能绘制的大小（物理像素）：重新读取图片失败。
-    Undrawn(PathBuf, (u32, u32)),
+    /// 请求时的图片版本（见 [`MarkdownPreview::images_version`]）、图片（解析后的本地路径）、
+    /// 读取结果。
+    Loaded(u64, PathBuf, Result<Arc<Picture>, String>),
+    /// 请求时的图片版本、图片、按显示大小（物理像素）绘制的像素。
+    Drawn(u64, PathBuf, Arc<Pixels>),
+    /// 请求时的图片版本、图片、未能绘制的大小（物理像素）：重新读取图片失败。
+    Undrawn(u64, PathBuf, (u32, u32)),
 }
 
 pub(crate) use winc_typeset::ImageSlot;
@@ -221,7 +222,7 @@ pub(crate) struct MarkdownPreview {
     pub images: HashMap<PathBuf, ImageSlot>,
     /// 各图片在文件中写的地址，键同 `images`：解码后的图片释放之后据此重新读取。
     pub(crate) urls: HashMap<PathBuf, String>,
-    /// docx 包中的图片：键与 `images` 相同（按文档所在目录解析后的路径），值是图片文件的
+    /// docx、EPUB 包中的图片：键与 `images` 相同（按文档所在目录解析后的路径），值是图片文件的
     /// 内容；读取这些图片时用这里的内容，不读磁盘。
     embedded: HashMap<PathBuf, Arc<[u8]>>,
     /// docx、EPUB 读取或转换失败的原因；没有失败时为 `None`。
@@ -373,7 +374,7 @@ pub(crate) struct MarkdownPreview {
     pub(crate) toolbar: Option<toolbar::SelectionToolbar>,
     /// 正文链接的检查结果。
     pub(crate) links: links::LinkChecks,
-    /// 右键点击的本地图片文件，供菜单「在新标签中打开图片」使用。
+    /// 右键点击的图片，键同 `images`。文档包中的图片只能复制，不能按文件打开。
     pub(crate) menu_picture: Option<PathBuf>,
     /// 右键点击的图片，供菜单「图片大小」使用。
     pub(crate) menu_image: Option<resize::ImageAt>,
@@ -541,6 +542,18 @@ impl Default for MarkdownPreview {
 }
 
 impl MarkdownPreview {
+    /// 键为 `path` 的图片取自文档包（docx、EPUB）时返回其内容，这样的图片在磁盘上没有文件。
+    pub(in crate::app) fn embedded_image(&self, path: &Path) -> Option<&Arc<[u8]>> {
+        self.embedded.get(path)
+    }
+
+    /// 切换或重新解析文档时一并丢弃图片菜单的目标，避免把包内图片的键当成磁盘路径。
+    fn clear_document_images(&mut self) {
+        self.menu_picture = None;
+        self.embedded.clear();
+        self.forget_images();
+    }
+
     /// 标签 `id` 关闭后释放其滚动位置和收起的标题。
     pub(crate) fn forget(&mut self, id: DocumentId) {
         self.scrolls.remove(&id);
@@ -601,8 +614,7 @@ impl MarkdownPreview {
         self.find_marks = None;
         self.motion = None;
         self.drag = drag::DragState::default();
-        self.forget_images();
-        self.embedded.clear();
+        self.clear_document_images();
         self.failed = None;
         self.contents = None;
         self.loaded.clear();
@@ -808,14 +820,27 @@ impl App {
         // 只重新解析改动所在的块。绘制之前没有其他地方持有 `parsed`，就地修改不复制。
         if let (Some(parsed), Some(checked), Some(cost)) = (md.parsed.as_mut(), md.checked, md.cost)
             && let Some(edit) = doc.byte_edit_since(checked)
-            && Arc::make_mut(parsed).reparse_local(
+            && let Some(keep_sections) = Arc::make_mut(parsed).reparse_local(
                 (edit.old, edit.new),
                 (rope.len_bytes(), inline_bytes(rope.len_bytes(), cost)),
                 |at| rope.byte_to_line(at),
                 |range| rope.byte_slice(range).to_string(),
             )
         {
-            md.parse_serial = md.parse_serial.wrapping_add(1);
+            let previous = md.parse_serial;
+            md.parse_serial = previous.wrapping_add(1);
+            if keep_sections {
+                if let Some(laid) = &mut md.layout
+                    && laid.sections_source == previous
+                {
+                    laid.sections_source = md.parse_serial;
+                }
+                if let Some(toc) = &mut md.toc_titles
+                    && toc.serial == previous
+                {
+                    toc.serial = md.parse_serial;
+                }
+            }
             md.pending = None;
             md.checked = Some(revision);
             return true;
@@ -842,6 +867,15 @@ impl App {
         while let Ok(done) = self.preview.markdown.receiver.try_recv() {
             let md = &mut self.preview.markdown;
             match done {
+                // 请求之后图片已作废（切换了文档、重新转换或联网设置变化），同一路径可能对应
+                // 另一张图片，丢弃结果。
+                Done::Loaded(version, ..)
+                | Done::Drawn(version, ..)
+                | Done::Undrawn(version, ..)
+                    if version != md.images_version =>
+                {
+                    continue;
+                }
                 Done::Parsed(id, revision, parsed, cost, lines) => {
                     if md.doc != Some(id) || md.pending != Some(revision) {
                         continue;
@@ -860,8 +894,7 @@ impl App {
                     md.pending = None;
                     md.checked = Some(revision);
                     converted = true;
-                    md.forget_images();
-                    md.embedded.clear();
+                    md.clear_document_images();
                     match result {
                         Ok((parsed, media, contents)) => {
                             // 本次打开后尚未滚动过的书，排版后回到记下的阅读位置。
@@ -888,8 +921,7 @@ impl App {
                         }
                     }
                 }
-                Done::Loaded(path, result) => {
-                    // 读取期间图片已作废（切换了文档或联网设置变化），丢弃结果。
+                Done::Loaded(_, path, result) => {
                     if !matches!(md.images.get(&path), Some(ImageSlot::Loading)) {
                         continue;
                     }
@@ -907,7 +939,7 @@ impl App {
                     md.images.insert(path.clone(), slot);
                     md.loaded.push(path);
                 }
-                Done::Drawn(path, drawn) => {
+                Done::Drawn(_, path, drawn) => {
                     if let Some(ImageSlot::Ready {
                         pixels, drawing, ..
                     }) = md.images.get_mut(&path)
@@ -919,10 +951,12 @@ impl App {
                         pixels.truncate(SIZES);
                     }
                 }
-                Done::Undrawn(path, size) => {
+                Done::Undrawn(_, path, size) => {
                     if let Some(ImageSlot::Ready { drawing, .. }) = md.images.get_mut(&path) {
                         drawing.retain(|&d| d != size);
                     }
+                    // 画面没有变化，等下一次重绘时再请求：为此重绘会立即再次请求，循环不止。
+                    continue;
                 }
             }
             changed = true;
@@ -941,7 +975,7 @@ impl App {
 
     /// 在编辑器中打开预览里链接指向的本地文件。
     ///
-    /// 目标同为 Markdown 时沿用当前的显示方式（分栏或只看预览）；`其他.md#标题` 在排版完成后
+    /// 未指定默认视图时，Markdown 链接可沿用当前的显示方式。`其他.md#标题` 在排版完成后
     /// 滚动到该标题。
     fn open_markdown_file(&mut self, path: &Path, url: &str, lsp_source: Option<LspSource>) {
         let source = self.editor.active().map(|d| (d.id, d.preview_mode()));
@@ -958,6 +992,7 @@ impl App {
             let id = doc.id;
             if let Some((_, mode)) = source
                 && doc.can_preview()
+                && !app.has_fixed_markdown_view(doc)
                 && doc.preview_mode() == PreviewMode::Source
             {
                 app.set_preview_mode(mode);

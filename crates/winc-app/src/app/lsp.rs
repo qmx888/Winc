@@ -4,15 +4,21 @@
 
 pub(in crate::app) mod actions;
 mod association;
+mod boxes;
+mod calls;
 pub(crate) mod card;
+pub(crate) mod catalog;
 mod commands;
+mod companion;
 mod completion;
 mod config_fix;
 mod configured;
 pub(in crate::app) mod edits;
+mod expand;
 mod failure;
 pub(in crate::app) mod features;
 mod folding;
+mod highlights;
 pub(crate) mod hover;
 mod hub;
 mod inlays;
@@ -31,11 +37,10 @@ mod semantic;
 mod settings;
 mod show;
 mod signature;
-mod symbols;
+pub(in crate::app) mod symbols;
 pub(crate) mod tip;
 mod tree_marks;
 pub(crate) use tree_marks::DiagSummary;
-mod vue;
 mod workspace;
 mod workspace_symbols;
 
@@ -55,6 +60,7 @@ pub(crate) use association::LspSource;
 use association::{NavigationOrigin, Reuse, Startup};
 pub(crate) use completion::{CompletionRow, symbol_kind};
 pub(super) use configured::{ProjectLspUpdate, ProjectStamp};
+pub(crate) use highlights::HighlightMark;
 pub(crate) use hub::Hub;
 #[cfg(all(test, unix))]
 pub(crate) use hub::IDLE_SHUTDOWN_AFTER;
@@ -77,6 +83,8 @@ struct Lookup {
     path: PathBuf,
     language: &'static str,
     request: ProbeRequest,
+    /// 尚未开始，等待语言的官方插件装好。
+    waiting: bool,
 }
 
 /// 工作区内的一种服务器命令。共享可执行文件的语言可以使用同一个进程。
@@ -100,6 +108,8 @@ pub struct ServerKey {
     pub(crate) overrides: Vec<(String, String)>,
     /// 插件提供的环境变量仅补充用户未设置的值。
     pub(crate) plugin_env: bool,
+    /// 代码框声明的 Python 解释器，使用项目的解释器时为 `None`。
+    pub(crate) python: Option<String>,
     /// 该服务器使用的项目选项。
     pub(crate) project: Option<std::sync::Arc<configured::ProjectOptions>>,
 }
@@ -126,10 +136,12 @@ pub struct Probe {
     language: &'static str,
     /// 查找时使用的工作区边界。
     folder: Option<PathBuf>,
-    /// 查找时配置的命令；未配置时为 `None`，按内置顺序选取一个服务器。
+    /// 查找时配置的命令，未配置时为 `None`，按插件声明的顺序选取一个服务器。
     configured: Option<Vec<winc_config::LspCommand>>,
     plugin: bool,
     platform: Option<winc_config::plugin::Platform>,
+    /// 查找时代码框声明的 Python 解释器。
+    python: Option<String>,
     /// 查找发出时的项目操作序号。晚到的结果不得覆盖其后作出的停用决定。
     epoch: u64,
     /// 是否为用户明确要求启动而查找。
@@ -138,11 +150,11 @@ pub struct Probe {
     navigated: bool,
     /// 查找得到的根目录仅为无项目/仓库标记时退回的文件父目录。
     fallback_root: bool,
-    /// 各条命令的查找结果按配置顺序排列，Vue 的配套服务器追加在末尾。
+    /// 各条命令的查找结果按配置顺序排列，配合的服务器追加在末尾。
     servers: Vec<Found>,
     /// 提供服务器的插件需要而找不到的程序，这时各条命令都不查找。
     missing: Option<Need>,
-    /// 项目的 `lsp.select` 值无法匹配任何命令或内置服务器时的警告文本；查找已降级到默认链。
+    /// 项目的 `lsp.select` 值无法匹配任何命令或服务器时的警告文本，查找已降级到默认链。
     selection_warning: Option<String>,
 }
 
@@ -151,8 +163,8 @@ pub struct Probe {
 struct Found {
     /// 文档所在项目的查找结果。
     server: Result<ServerKey, String>,
-    /// 是否为需要 TypeScript 服务器配合的 Vue 服务器。
-    vue: bool,
+    /// 是否为需要另一个服务器配合的服务器。
+    paired: bool,
     /// 当前复用的服务器。
     reuse: Option<Reuse>,
     /// 程序由项目配置选定，或在插件指定的项目目录中找到。
@@ -294,10 +306,16 @@ pub(crate) struct Manager {
     actions: actions::Actions,
     /// 光标处联动编辑范围的查询。
     linked: linked::Linked,
+    /// 光标处符号的语义引用高亮。
+    highlights: highlights::DocumentHighlights,
     /// 诊断卡片的缓存及其位置上的代码操作。
     card: card::CardState,
     /// 正在就地重命名的符号。
     rename: Option<rename::Renaming>,
+    /// 等待应答的扩大选区操作。
+    expanding: Option<expand::Expanding>,
+    /// 由插件页面中的代码框拼成的文档。
+    boxes: boxes::Boxes,
     /// 语义标记的查询和文档缓存。
     semantic: semantic::Semantic,
     /// 内联提示的请求状态。
@@ -305,13 +323,19 @@ pub(crate) struct Manager {
     /// 拉取诊断的请求状态和各文档的结果标识。
     pull: pull::PullState,
     /// 供符号列表、大纲与粘滞滚动共用的缓存。
-    symbols: symbols::Symbols,
+    pub(in crate::app) symbols: symbols::Symbols,
     /// 折叠范围的请求计时。
     folding: folding::Folding,
     /// 快速打开中 `#` 模式的工作区符号。
     workspace_symbols: workspace_symbols::WorkspaceSymbols,
+    /// 引用查询在状态栏中的等待提示。
+    references: navigation::ReferenceProgress,
+    /// 等待项目配置或语言服务器查找结果的导航。
+    navigation: Option<navigation::DeferredNavigation>,
     /// 正在后台读取预览行的定义或引用列表。
     previews: Option<navigation::PlacePreviews>,
+    /// 辅助栏中当前的调用层级。
+    calls: Option<calls::Tree>,
     /// 问题面板。
     pub(in crate::app) panel: problems::ProblemsPanel,
     /// 按插件清单检查的文档。
@@ -351,9 +375,24 @@ impl Manager {
 }
 
 impl App {
-    /// 语言服务器模块是否开启，默认关闭。关闭时不查找服务器，也不给出启用提示和状态栏项。
+    /// 语言服务器是否可用。`lsp.enabled` 没有写明时，插件或用户的设置提供了服务器即可用。不可用时
+    /// 不查找服务器，也不给出启用提示和状态栏项。
     pub(crate) fn lsp_enabled(&self) -> bool {
-        self.config.lsp_enabled.unwrap_or(false)
+        self.lsp_enabled_with(self.contributions())
+    }
+
+    /// 插件提供的内容为 `active` 时语言服务器是否可用，见 [`App::lsp_enabled`]。
+    pub(in crate::app) fn lsp_enabled_with(
+        &self,
+        active: Option<&crate::app::plugins::Contributions>,
+    ) -> bool {
+        self.config.lsp_enabled.unwrap_or_else(|| {
+            let hosts = self.config.remote_hosts.values();
+            active.is_some_and(|active| active.has_servers())
+                || std::iter::once(&self.config.lsp_commands)
+                    .chain(hosts.map(|host| &host.lsp_commands))
+                    .any(|commands| commands.values().any(|list| !list.is_empty()))
+        })
     }
 
     /// 用户是否停用了语言 `language` 的服务器（`lsp.commands` 或打开的目录所在主机的
@@ -372,6 +411,11 @@ impl App {
     /// 返回进程内各窗口共用的服务器进程及其状态。
     pub(super) fn lsp_hub(&self) -> Rc<RefCell<Hub>> {
         Rc::clone(&self.link.shared.lsp)
+    }
+
+    /// 向服务器 `key` 的 LSP 日志追加一行客户端诊断说明。
+    pub(in crate::app) fn lsp_append_log(&self, key: &ServerKey, message: String) {
+        self.lsp_hub().borrow_mut().append_log(key, message);
     }
 
     /// 返回本窗口在 [`Hub`] 中的标识。
@@ -399,7 +443,11 @@ impl App {
                 self.offer_lsp(key.clone());
                 continue;
             }
+            let servers = self.lsp_servers();
+            let python = || self.lsp_python_for(key);
             let launch = hub::Launch {
+                initialization: configured::default_initialization(&servers, key, python),
+                servers,
                 shell: self.format.formatter.shell().clone(),
                 proxy: self.link.proxy.clone(),
                 settings: self.lsp_settings_for(key),
@@ -440,9 +488,12 @@ impl App {
                 return;
             }
             let settings = self.lsp_settings_for(key);
+            let servers = self.lsp_servers();
+            let python = || self.lsp_python_for(key);
+            let initialization = configured::default_initialization(&servers, key, python);
             self.lsp_hub()
                 .borrow_mut()
-                .set_launch_settings(key, settings);
+                .set_launch_config(key, settings, initialization, servers);
         }
         let start = (self.lsp_hub().borrow_mut()).stop(key, self.lsp_owner(), restart);
         if start {
@@ -453,10 +504,13 @@ impl App {
         self.request_redraw();
     }
 
-    /// 为内置 Python 语言服务器解析默认的解释器（主机路径）：
+    /// 为 Python 语言服务器解析默认的解释器（主机路径）：
     /// 优先使用用户在当前工作区选择的解释器（`chosen_python`），其次自动探测服务器根目录及
     /// 所属工作区根目录中的 `.venv` / `venv`。
     fn lsp_python_for(&self, key: &ServerKey) -> Option<String> {
+        if key.python.is_some() {
+            return key.python.clone();
+        }
         let folder = self.project_for_lsp(&key.root);
         if let Some(chosen) = self.chosen_python()
             && let Some(root) = self.editor.root()
@@ -481,7 +535,8 @@ impl App {
 
     /// 计算服务器 `key` 应使用的设置（JSON 原文）。
     fn lsp_settings_for(&self, key: &ServerKey) -> Option<String> {
-        configured::settings_of(&self.config.lsp_servers, key, || self.lsp_python_for(key))
+        let python = || self.lsp_python_for(key);
+        configured::settings_of(&self.lsp_servers(), &self.config.lsp_servers, key, python)
     }
 
     /// 将当前计算出的服务器设置同步给运行中的服务器（如切换 Python 解释器后）。
@@ -534,7 +589,7 @@ impl App {
         });
         self.release_unused_lsp(unused);
         self.lsp.pending.clear();
-        let ids: Vec<_> = self.editor.documents.iter().map(|doc| doc.id).collect();
+        let ids: Vec<_> = self.editor.every().map(|doc| doc.id).collect();
         for id in ids {
             self.probe_lsp(id, false);
         }
@@ -557,24 +612,38 @@ impl App {
         winc_editor::shell::lsp_path(reference, uri)
     }
 
+    /// 把服务器 `source` 给出的文件 URI 换算为本程序的路径，按该服务器所在的主机换算。来源未知时
+    /// 同 [`App::lsp_uri_path`]。
+    fn lsp_source_path(&self, source: Option<&LspSource>, uri: &str) -> Option<PathBuf> {
+        match source {
+            Some(LspSource(key)) => winc_editor::shell::lsp_path(&key.root, uri),
+            None => self.lsp_uri_path(uri),
+        }
+    }
+
     /// 是否有服务器在运行或进行关闭握手。
     pub(crate) fn lsp_running(&self) -> bool {
         self.link.shared.lsp.borrow().running()
     }
 
-    /// 窗口关闭时解除全部文档关联，不再使用各服务器；其他窗口仍在使用的服务器继续运行。
+    /// 窗口关闭或禁用语言服务器时解除全部文档关联，不再使用各服务器；其他窗口仍在使用的服务器继续运行。
     pub(crate) fn leave_lsp(&mut self) {
         self.lsp_hub().borrow_mut().leave(self.lsp_owner());
         let sessions = std::mem::take(&mut self.lsp.sessions);
         self.lsp.groups.clear();
         self.lsp.origins.clear();
         self.lsp.project_starts.clear();
-        for (id, _) in sessions.into_values().flat_map(|session| session.documents) {
-            if let Some(doc) = self.editor.document_mut(id) {
-                doc.detach_all_lsp();
+        self.lsp.elsewhere.clear();
+        for (key, session) in sessions {
+            self.workspace_symbols_detached(&key);
+            for (id, _) in session.documents {
+                if let Some(doc) = self.editor.document_mut(id) {
+                    doc.detach_all_lsp();
+                }
+                self.forget_lsp_features(id);
             }
-            self.forget_lsp_features(id);
         }
+        self.lsp.bump_diagnostics();
         self.close_lsp_problems();
     }
 
@@ -636,7 +705,7 @@ impl App {
         });
         self.lsp
             .pending
-            .retain(|id, _| self.editor.index_of(*id).is_some());
+            .retain(|id, _| self.editor.document(*id).is_some());
         if !self.lsp.origins.is_empty() {
             self.lsp.origins.retain(|id, origin| {
                 self.editor
@@ -649,17 +718,29 @@ impl App {
             return;
         }
         self.sync_lsp_documents();
-        let ids: Vec<_> = self.editor.documents.iter().map(|doc| doc.id).collect();
+        let ids: Vec<_> = self.editor.every().map(|doc| doc.id).collect();
         for id in ids {
             self.probe_lsp(id, false);
         }
     }
 
-    /// 绘制前同步正在编辑的文档。其余文档在后台读取和批量修改完成时同步。
+    /// 绘制前同步正在编辑的文档和代码框拼成的文档。其余文档在后台读取和批量修改完成时同步。
     pub(in crate::app) fn track_lsp(&mut self) {
+        self.sync_code_boxes();
+        for id in self.lsp.boxes.documents() {
+            self.track_lsp_document(id, false);
+        }
         let active = self.editor.active().map(|doc| doc.id);
         let changed = std::mem::replace(&mut self.lsp.active, active) != active;
         let Some(id) = active else { return };
+        if changed {
+            self.install_used_plugins();
+        }
+        self.track_lsp_document(id, changed);
+    }
+
+    /// 向各服务器发送文档 `id` 的修改，`changed` 表示刚切换到该文档，需要查找服务器。
+    fn track_lsp_document(&mut self, id: DocumentId, changed: bool) {
         let hub = self.lsp_hub();
         let running = hub.borrow().running();
         if changed || running {
@@ -671,7 +752,7 @@ impl App {
         let Some(probe) = self.lsp.probes.get(&id) else {
             return;
         };
-        let Some(doc) = self.editor.active_mut() else {
+        let Some(doc) = self.editor.document_mut(id) else {
             return;
         };
         // 文档已更名或换了语言：解除与各服务器的关联，之后按新的查找结果重新关联。
@@ -721,8 +802,7 @@ impl App {
                 }
                 Some(_) => {}
                 None => {
-                    unsynced |= (!probe.navigated || !doc.in_provisional())
-                        && !self.lsp.elsewhere.contains(&id);
+                    unsynced |= !doc.in_provisional() && !self.lsp.elsewhere.contains(&id);
                 }
             }
         }
@@ -790,7 +870,7 @@ impl App {
                     && probe.folder == folder
                     && doc.supports_lsp()
             };
-            if self.editor.documents.iter().any(&belongs) {
+            if self.editor.every().any(&belongs) {
                 hub.join(&key, owner);
             }
             let session = self.lsp.sessions.entry(key.clone()).or_default();
@@ -811,7 +891,7 @@ impl App {
                     doc.detach_lsp(sent.server);
                 }
             }
-            for doc in self.editor.documents.iter_mut().filter(|doc| belongs(doc)) {
+            for doc in self.editor.every_mut().filter(|doc| belongs(doc)) {
                 if let Some(sent) = session.documents.get_mut(&doc.id)
                     && doc.lsp_attached_to(sent.server)
                 {
@@ -823,7 +903,7 @@ impl App {
                     }
                     continue;
                 }
-                if doc.in_provisional() && probes[&doc.id].navigated {
+                if doc.in_provisional() {
                     continue;
                 }
                 let Some(path) = &doc.path else { continue };

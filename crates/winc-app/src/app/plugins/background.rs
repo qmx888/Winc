@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use winc_config::plugin::{CommandOutput, CommandStdin};
+use winc_config::Json;
+use winc_config::plugin::{CommandOutput, CommandStdin, Split};
+use winc_editor::panes::Axis;
 use winc_editor::shell::{BackgroundExit, Cancel, Kept, PLUGIN_TEXT_LIMIT};
 
 use super::logs::LiveOutput;
@@ -27,7 +29,7 @@ pub(in crate::app) enum Destination {
     /// 在启动命令的编辑区中显示输出。
     Popup(Popup),
     Edit(Edit),
-    NewDocument(Option<String>),
+    NewDocument(Option<String>, Option<Split>),
     Clipboard,
     Open {
         base: PathBuf,
@@ -118,6 +120,7 @@ enum Effect {
     },
     NewDocument {
         language: Option<String>,
+        split: Option<Split>,
         text: String,
     },
     Clipboard(String),
@@ -225,7 +228,9 @@ impl Destination {
                 }),
                 None => Self::Notify { title: true },
             },
-            CommandOutput::NewDocument { language } => Self::NewDocument(language.clone()),
+            CommandOutput::NewDocument { language, split } => {
+                Self::NewDocument(language.clone(), *split)
+            }
             CommandOutput::Clipboard => Self::Clipboard,
             CommandOutput::OpenFolder => Self::OpenFolder(dir.to_path_buf()),
             CommandOutput::Open { path } => {
@@ -251,7 +256,7 @@ impl Destination {
         match self {
             Self::Notify { .. } | Self::Popup(_) => Kept::Tail(NOTIFY_TAIL),
             Self::Open { .. } => Kept::Nothing,
-            Self::Edit(_) | Self::NewDocument(_) | Self::Clipboard | Self::OpenFolder(_) => {
+            Self::Edit(_) | Self::NewDocument(..) | Self::Clipboard | Self::OpenFolder(_) => {
                 Kept::Whole
             }
         }
@@ -275,7 +280,11 @@ impl Destination {
                 edit: Box::new(edit),
                 text,
             },
-            Self::NewDocument(language) => Effect::NewDocument { language, text },
+            Self::NewDocument(language, split) => Effect::NewDocument {
+                language,
+                split,
+                text,
+            },
             Self::Clipboard => Effect::Clipboard(text),
             Self::Open { base, relative } => Effect::Open(open::OutputFile::read(&base, &relative)),
             Self::OpenFolder(dir) => Effect::OpenFolder(open::output_folder(&dir, &text, mask)),
@@ -283,27 +292,71 @@ impl Destination {
     }
 }
 
+/// 结构化输入和普通输入共用文本大小限制。路径与 `${file:path}` 一致，在命令所属主机上使用。
 pub(in crate::app) fn command_input(
     stdin: CommandStdin,
     doc: Option<&winc_editor::Document>,
+    file: impl FnOnce() -> Option<String>,
 ) -> Result<Vec<u8>, &'static str> {
     if stdin == CommandStdin::None {
         return Ok(Vec::new());
     }
     let doc = doc.ok_or(t!("settings-plugin-command-document-required"))?;
-    let range = if stdin == CommandStdin::Selection {
-        let range = doc.selection.range();
-        if range.is_empty() {
-            return Err(t!("settings-plugin-command-selection-required"));
-        }
-        range
+    let limit = t!("settings-plugin-command-input-too-large");
+    let (kind, range, language, text) = if stdin == CommandStdin::CodeBlockJson {
+        let rope = doc
+            .text()
+            .rope()
+            .filter(|r| r.len_bytes() <= PLUGIN_TEXT_LIMIT)
+            .ok_or(limit)?;
+        let source = std::borrow::Cow::<str>::from(rope.slice(..));
+        let at = rope.char_to_byte(doc.selection.head.min(rope.len_chars()));
+        let block = winc_preview::markdown::syntax::fenced_code_at(&source, at)
+            .ok_or(t!("settings-plugin-command-code-block-required"))?;
+        let range = rope.byte_to_char(block.range.start)..rope.byte_to_char(block.range.end);
+        let language = block
+            .language
+            .map(|name| winc_syntax::fence(&name).map_or(name, |lang| lang.id.to_owned()));
+        ("codeBlock", range, language, block.text)
     } else {
-        0..doc.text().end_pos()
+        let range = if stdin.needs_selection() {
+            let range = doc.selection.range();
+            if range.is_empty() || range.end > doc.text().end_pos() {
+                return Err(t!("settings-plugin-command-selection-required"));
+            }
+            range
+        } else {
+            0..doc.text().end_pos()
+        };
+        let text = doc
+            .text()
+            .text_range(range.start, range.end, PLUGIN_TEXT_LIMIT as u64)
+            .ok_or(limit)?;
+        if stdin != CommandStdin::SelectionJson {
+            return Ok(text.into_bytes());
+        }
+        (
+            "selection",
+            range,
+            Some(doc.highlighter.language().id.to_owned()),
+            text,
+        )
     };
-    doc.text()
-        .text_range(range.start, range.end, PLUGIN_TEXT_LIMIT as u64)
-        .map(String::into_bytes)
-        .ok_or(t!("settings-plugin-command-input-too-large"))
+    let range = Json::object([
+        ("start", code::point(doc.text(), range.start)),
+        ("end", code::point(doc.text(), range.end)),
+    ]);
+    let input = Json::object([
+        ("kind", Json::String(kind.to_owned())),
+        ("file", file().map_or(Json::Null, Json::String)),
+        ("language", language.map_or(Json::Null, Json::String)),
+        ("range", range),
+        ("text", Json::String(text)),
+    ])
+    .compact();
+    (input.len() <= PLUGIN_TEXT_LIMIT)
+        .then(|| input.into_bytes())
+        .ok_or(limit)
 }
 
 impl BackgroundCommand {
@@ -392,6 +445,9 @@ fn replace_text(
 impl App {
     pub(in crate::app) fn finish_background_plugin_command(&mut self, done: PluginCommandFinished) {
         let running = self.plugin_runtime.command_runs.running.finish(done.run);
+        if let Some(root) = running.as_ref().and_then(|run| run.latex_root.as_deref()) {
+            self.preview.latex.plugin_ran(&done.plugin, root);
+        }
         let (text, dropped) = match running.and_then(|running| running.live.take(true)) {
             Some((rest, dropped)) => (format!("{rest}\n{}", done.end), dropped),
             None => (done.end, false),
@@ -498,7 +554,11 @@ impl App {
                 }
                 self.request_redraw();
             }
-            Effect::NewDocument { language, text } => {
+            Effect::NewDocument {
+                language,
+                split,
+                text,
+            } => {
                 let language = match language {
                     Some(id) => {
                         let Some(language) =
@@ -514,7 +574,19 @@ impl App {
                     }
                     None => None,
                 };
-                self.new_file_with_text(text, language);
+                // 命令结束时用户可能正在改名，切换标签或分屏都会提交尚未输完的名字。
+                let opener = self.add_text_tab(text, language, !self.code_prompt_open());
+                if let (Some(side), Some(opener)) = (split, opener) {
+                    // 输出标签移出后，原窗格仍显示拆分前的标签。
+                    self.editor.set_tab_opener(opener);
+                    let (axis, before) = match side {
+                        Split::Left => (Axis::Row, true),
+                        Split::Right => (Axis::Row, false),
+                        Split::Up => (Axis::Column, true),
+                        Split::Down => (Axis::Column, false),
+                    };
+                    self.move_to_split_at(axis, before);
+                }
             }
             Effect::Clipboard(text) => {
                 if self.clipboard.set_text(text, false) {

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use winc_backend::remote;
 use winc_core::Lines;
 use winc_pty::input;
 use winc_pty::protocol::Modes;
@@ -17,22 +18,48 @@ use super::{App, Focus, HeldInput, TermTab, os_bytes};
 /// 该间隔足以让解释器先读完粘贴序列，同时不产生可察觉的执行延迟。
 const PASTE_SETTLE: Duration = Duration::from_millis(30);
 
-/// 返回拖到终端上的 `path` 插入的文字：见 [`path_text`]，后跟一个空格。
-fn dropped_path_text(path: &Path) -> String {
-    format!("{} ", path_text(path))
-}
-
 /// 返回拖到或粘贴到终端中的文件 `path` 的文字：该文件在所在主机上的路径，按需加引号。
 ///
-/// Windows 本机的路径按 Windows 命令行的规则加双引号（[`windows_quote`]），其余按 shell 的规则
-/// 加单引号（[`shell_quote`]）。
+/// Windows 本机的路径，以及用 cmd 或 PowerShell 登录的 Windows 主机上的路径，按 Windows 命令行的
+/// 规则加双引号（[`windows_quote`]），其余按 shell 的规则加单引号（[`shell_quote`]）。
 pub(super) fn path_text(path: &Path) -> String {
-    let native = winc_backend::native_lossy(path);
-    if cfg!(windows) && !winc_backend::is_remote(path) {
+    let native = winc_backend::host_text(path);
+    let windows = match winc_backend::locate(path) {
+        Some(at) => remote::host(&at.target).is_some_and(|host| !host.posix_shell()),
+        None => cfg!(windows),
+    };
+    if windows {
         windows_quote(&native)
     } else {
-        shell_quote(Path::new(&*native))
+        shell_quote(Path::new(&native))
     }
+}
+
+/// 只把接收端所在发行版的路径换成 Linux 路径。跨发行版时，资源管理器的 UNC 路径保留完整地址，
+/// 文件树的虚拟路径不能直接交给另一台主机。
+fn dropped_path(path: &Path, tab: &TermTab) -> Option<String> {
+    let quoted = match (tab.wsl_distro(), winc_backend::locate(path)) {
+        (Some(distro), Some(at)) => {
+            if !at.target.distro()?.eq_ignore_ascii_case(distro) {
+                return None;
+            }
+            shell_quote(Path::new(std::str::from_utf8(&at.path).ok()?))
+        }
+        (Some(distro), None) => match winc_editor::wsl::locate(path) {
+            Some(file) if file.distro.eq_ignore_ascii_case(distro) => {
+                shell_quote(Path::new(&file.path))
+            }
+            _ => shell_quote(path),
+        },
+        (None, Some(at)) if at.target.distro().is_some() => {
+            if tab.remote_target.is_some() {
+                return None;
+            }
+            path_text(&crate::app::remote::mounts::wsl_share(&at)?)
+        }
+        (None, _) => path_text(path),
+    };
+    Some(quoted)
 }
 
 /// 给 Windows 命令行用的路径：只有字母、数字和 `\ / : . _ -` 时原样，否则用双引号包起来。
@@ -63,17 +90,7 @@ pub(crate) fn shell_quote(path: &Path) -> String {
     if !text.is_empty() && text.chars().all(shell_safe) {
         return text.into_owned();
     }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('\'');
-    for c in text.chars() {
-        if c == '\'' {
-            out.push_str(r"'\''");
-        } else {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    out
+    winc_pty::scripts::single_quoted(&text)
 }
 
 impl App {
@@ -95,9 +112,8 @@ impl App {
             .filter(|&at| !self.terminal.group_tabs(at).is_empty())
     }
 
-    /// 文件拖到了第 `group` 个终端栏（见 [`Self::terminal_drop_group`]）的 `(x, y)` 处：改用该处的
-    /// 窗格，在光标处一次插入加好引号的各个路径，每个路径后面跟一个空格。远端的文件插入在远端
-    /// 主机上的路径。任一路径含控制字符时不插入。
+    /// 先定位到实际接收输入的窗格。同一栏里的终端可能连接不同的主机。
+    /// SSH 和容器终端先上传本机文件，各个路径独立粘贴；本机和 WSL 沿用直接输入。
     pub(in crate::app) fn drop_paths_on_terminal(
         &mut self,
         group: usize,
@@ -105,12 +121,35 @@ impl App {
         y: f32,
         paths: &[PathBuf],
     ) {
-        let text: String = paths.iter().map(|path| dropped_path_text(path)).collect();
-        if text.chars().any(char::is_control) {
+        self.focus_terminal_group(group);
+        if self.terminal.group_at != group || self.terminal_split_at(x, y).is_some() {
             return;
         }
-        self.focus_terminal_group(group);
-        self.focus_terminal_pane_at(x, y);
+        if let Some(at) = self.terminal_pane_at(x, y) {
+            self.focus_terminal_pane(at);
+        }
+        let Some(tab) = self.terminal.tab() else {
+            return;
+        };
+        if let Some(target) = tab.upload_target().filter(|t| t.distro().is_none()) {
+            // 面板标签栏和竖排列表可能指向另一个标签，那里不发起上传。
+            if self.terminal_view().contains(x, y) {
+                self.set_focus(Focus::Terminal);
+                self.queue_remote_drop(target, paths);
+            }
+            return;
+        }
+        let mut text = String::new();
+        for path in paths {
+            let Some(quoted) = dropped_path(path, tab) else {
+                return;
+            };
+            text.push_str(&quoted);
+            text.push(' ');
+        }
+        if text.contains(char::is_control) {
+            return;
+        }
         self.terminal_input(text.into_bytes());
         self.set_focus(Focus::Terminal);
         self.request_redraw();
@@ -212,12 +251,12 @@ impl App {
         let unusable = self.terminal.tab().is_some_and(|tab| {
             // 已退出的运行标签重新启动的是它的程序，不是 shell。
             let finished = !crashed && tab.ended.is_some() && tab.run.is_some();
-            let busy = !crashed && tab.ended.is_none() && !tab_is_idle_shell(tab);
+            let busy = !crashed && tab.ended.is_none() && !tab.is_idle_shell();
             finished || need_idle_shell && (busy || !shown && tab.remote_target != host)
         });
         if unusable {
             let idle = (self.terminal.tabs.iter())
-                .position(|tab| tab.remote_target == host && tab_is_idle_shell(tab));
+                .position(|tab| tab.remote_target == host && tab.is_idle_shell());
             if let Some(idle) = idle {
                 self.activate_terminal_tab(idle);
             } else {
@@ -291,11 +330,6 @@ impl App {
         self.flush_held_terminal_input();
         None
     }
-}
-
-/// 终端标签是否处于空闲的交互式 shell（无前台程序且未进入 TUI 交互模式）。
-fn tab_is_idle_shell(tab: &TermTab) -> bool {
-    tab.is_plain_shell() && tab.busy().is_none()
 }
 
 mod statement;

@@ -297,6 +297,7 @@ impl App {
             (listed.format.iter().map(|&id| (Task::Format, id)))
                 .chain(listed.fix.iter().map(|&id| (Task::Fix, id)))
         };
+        let choices = self.lsp_choices();
         let configured = rows().filter_map(|(task, id)| {
             let (command, _, plugin) = self.format_command(task, id, Some(project));
             let plan = plans
@@ -317,9 +318,9 @@ impl App {
             .filter(|((_, _, command, _), _)| command.is_none())
             .filter_map(|(_, chosen)| chosen.plan.as_ref().ok())
             .flat_map(Plan::guess_programs);
-        // 语言服务器菜单同样按此注明内置服务器是否安装。
+        // 语言服务器菜单同样按此注明服务器是否安装。
         let lsp = self.lsp_enabled();
-        let servers = (winc_lsp::SERVERS.iter().filter(|_| lsp)).map(|server| server.name);
+        let servers = (choices.iter().filter(|_| lsp)).map(|server| server.name.as_str());
         self.settings.probing = self.format.formatter.probe_tools(
             &plans.place,
             configured.chain(presets).chain(guesses).chain(servers),
@@ -581,9 +582,6 @@ impl App {
                 };
                 (Some(warning), tools)
             }
-            Some(Ok(_)) if configured.is_some_and(|c| Plan::reads_file_from_disk(c)) => {
-                (Some(t!("format-tool-reads-disk").to_owned()), Vec::new())
-            }
             Some(Ok(plan)) => match self.tool_installed(&plan, chosen) {
                 Some(false) => {
                     let tool = plan.tool().into_owned();
@@ -704,9 +702,13 @@ impl App {
             Setting::SaveTheme => return self.save_theme_import(false),
             Setting::ReplaceTheme => return self.save_theme_import(true),
             Setting::CancelTheme => return self.cancel_theme_import(),
-            Setting::AddAiHeader | Setting::AddRemoteEnv | Setting::AddHostEnv => {
+            Setting::AddAiHeader
+            | Setting::AddRemoteEnv
+            | Setting::AddHostEnv
+            | Setting::AddDebugAdapter => {
                 return self.settings_start_editing(setting);
             }
+            Setting::AddDebugLanguage => (MenuTarget::AddDebugLanguage, row.row.inset(4.0, 4.0)),
             Setting::AddLanguage => (
                 MenuTarget::AddLanguage(Task::Format),
                 row.row.inset(4.0, 4.0),
@@ -725,6 +727,8 @@ impl App {
             | Setting::VimKey(_)
             | Setting::GitOpenWorktree
             | Setting::GitLogPlacement
+            | Setting::LspEnabled
+            | Setting::DebugEnabled
             | Setting::GitPullMode
             | Setting::StartupView
             | Setting::CopyPathSeparator
@@ -743,9 +747,12 @@ impl App {
             | Setting::Zoom
             | Setting::BackgroundImage
             | Setting::BackgroundFit
+            | Setting::MarkdownDefaultView
             | Setting::TextWidth
             | Setting::SplitPreviewPosition
             | Setting::OutlinePosition
+            | Setting::OpenEditorsPosition
+            | Setting::FilesEncoding
             | Setting::DefaultLanguage
             | Setting::TerminalPosition
             | Setting::TerminalTabPosition
@@ -764,6 +771,7 @@ impl App {
                     Setting::VimClipboard => MenuTarget::VimClipboard,
                     Setting::VimKey(c) => MenuTarget::VimKey(c),
                     Setting::GitOpenWorktree => MenuTarget::OpenWorktree,
+                    Setting::LspEnabled | Setting::DebugEnabled => MenuTarget::ToolMode(setting),
                     Setting::GitPullMode => MenuTarget::PullMode,
                     Setting::StartupView => MenuTarget::StartupView,
                     Setting::CopyPathSeparator | Setting::CopyRelativePathSeparator => {
@@ -784,9 +792,12 @@ impl App {
                     Setting::BackgroundImage => MenuTarget::BackgroundImage,
                     Setting::AiCommitPrompt => MenuTarget::CommitPrompt,
                     Setting::BackgroundFit => MenuTarget::BackgroundFit,
+                    Setting::MarkdownDefaultView => MenuTarget::MarkdownDefaultView,
                     Setting::TextWidth => MenuTarget::TextWidth,
                     Setting::SplitPreviewPosition => MenuTarget::SplitPreviewPosition,
                     Setting::OutlinePosition => MenuTarget::OutlinePosition,
+                    Setting::OpenEditorsPosition => MenuTarget::OpenEditorsPosition,
+                    Setting::FilesEncoding => MenuTarget::FilesEncoding,
                     Setting::DefaultLanguage => MenuTarget::DefaultLanguage,
                     Setting::TerminalPosition => MenuTarget::TerminalPosition,
                     Setting::TerminalTabPosition => MenuTarget::TerminalTabPosition,
@@ -799,10 +810,13 @@ impl App {
                 let (_, y) = menu_below(row.control);
                 return self.open_context_menu(target, (row.control.right(), y));
             }
-            Setting::AddLspLanguage => (MenuTarget::AddLspLanguage, row.row.inset(4.0, 4.0)),
             // 命令的菜单与其他选项的菜单相同：右边与控件对齐，向左展开，不超出设置卡片。
-            Setting::LspCommand(..) | Setting::FormatCommand(_) | Setting::FixCommand(_) => {
+            Setting::DebugLanguage(_)
+            | Setting::LspCommand(..)
+            | Setting::FormatCommand(_)
+            | Setting::FixCommand(_) => {
                 let target = match setting {
+                    Setting::DebugLanguage(id) => MenuTarget::DebugLanguage(id),
                     Setting::LspCommand(id, slot) => MenuTarget::LspServer(id, slot),
                     Setting::FormatCommand(id) => MenuTarget::Tool(Task::Format, id),
                     Setting::FixCommand(id) => MenuTarget::Tool(Task::Fix, id),
@@ -821,7 +835,10 @@ impl App {
             }
             _ if setting.is_text_field() => return self.settings_start_editing(setting),
             Setting::Updates => return self.settings_check_updates(),
+            Setting::ConfigKey(key) => return self.open_global_config_key(key),
+            Setting::ProjectConfigKey(key) => return self.open_project_config(Some(key)),
             Setting::OpenConfig => return self.open_global_config(),
+            Setting::OpenProjectConfig => return self.open_project_config(None),
             Setting::DefaultApps => {
                 if let Err(e) = crate::shell_integration::open_default_apps() {
                     let message = t!("settings-link-open-failed", error = e.to_string());

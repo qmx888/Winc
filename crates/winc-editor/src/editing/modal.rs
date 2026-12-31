@@ -4,7 +4,7 @@
 //! [`Document::apply`]，并提供按文本行之外的单位（已折叠的区域、显示行）查询位置的方法。
 
 use std::collections::VecDeque;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::time::{Duration, Instant};
 
 use winc_core::edit::EditKind;
@@ -41,24 +41,57 @@ pub(crate) struct Marks {
     tracked: VecDeque<usize>,
 }
 
+fn keeps_layout(text: &Content, start: usize, end: usize, inserted: &str) -> bool {
+    if end > text.end_pos() {
+        return false;
+    }
+    match text {
+        Content::Rope(rope) => {
+            winc_core::text::same_line_breaks(rope.slice(start..end).chars(), inserted.chars())
+        }
+        Content::Large(large) => {
+            winc_core::text::same_line_breaks(large.substring(start, end).chars(), inserted.chars())
+        }
+    }
+}
+
 impl Marks {
     /// 是否没有任何标记与修改记录。
     pub(crate) fn is_empty(&self) -> bool {
         self.marks.is_empty() && self.changes.is_empty() && self.tracked.is_empty()
     }
 
-    /// 文本 `text` 即将被修改：从 `start` 起的 `removed` 个字符换成 `inserted` 个字符。
+    /// 按快照间的位置映射移动各处标记。整行已删除时只保留修改列表中的位置，与 [`Self::edit`] 一致。
+    pub(crate) fn remap(&mut self, map: impl Fn(usize) -> (usize, bool)) {
+        let move_mark = |pos: &mut usize| {
+            let (next, deleted) = map(*pos);
+            *pos = next;
+            !deleted
+        };
+        self.marks.retain_mut(|(_, pos)| move_mark(pos));
+        self.tracked.retain_mut(move_mark);
+        for pos in &mut self.changes {
+            *pos = map(*pos).0;
+        }
+    }
+
+    /// 文本 `text` 即将被修改：从 `start` 起的 `removed` 个字符换成 `inserted`。
     ///
-    /// 所在的行被整行删除的标记一并删除，其余位置随修改移动。
-    pub(crate) fn edit(&mut self, text: &Content, start: usize, removed: usize, inserted: usize) {
+    /// 所在的行被整行删除的标记一并删除，其余位置随修改移动。字符数与各换行符的位置和种类都不变
+    /// 的替换（如切换大小写）不移动也不删除任何位置。
+    pub(crate) fn edit(&mut self, text: &Content, start: usize, removed: usize, inserted: &str) {
         let end = start + removed;
+        let count = inserted.chars().count();
+        if count == removed && keeps_layout(text, start, end, inserted) {
+            return;
+        }
         let moved = |pos: usize| {
             if pos < start {
                 pos
             } else if pos < end {
                 start
             } else {
-                pos - removed + inserted
+                pos - removed + count
             }
         };
         // 位置所在的行是否被整行删除。
@@ -106,36 +139,37 @@ impl ModalPattern {
         })
     }
 
-    /// 返回第 `line` 行上的匹配（字符偏移），按起点排序，到第一处起点不小于 `until` 的为止。
+    /// 按起点顺序查找第 `line` 行上位于 `range` 内的匹配，直到 `visit` 返回 `Break`。
     /// 从 `started` 起超过时间上限时返回 `None`。
     ///
-    /// 从行首起依次查找：非空的匹配之后从其终点继续，空的匹配之后前进一个字符；跨行的模式
-    /// 可以延伸到之后的行，起点仍在该行之内。
+    /// 非空的匹配之后从其终点继续，空的匹配之后前进一个字符。跨行的模式可以延伸到之后的行，
+    /// 起点仍在该行之内。
     fn in_line(
         &self,
         text: &Content,
         line: usize,
-        until: usize,
+        range: Range<usize>,
         started: Instant,
-    ) -> Option<Vec<(usize, usize)>> {
-        let start = text.line_start(line);
-        let (haystack, len) = self.haystack(text, line);
-        let mut chars = CharCursor::default();
-        let mut found = Vec::new();
+        mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Option<ControlFlow<()>> {
+        let start = range.start;
+        let (haystack, len, mut chars) = self.haystack(text, line, range);
+        let mut count = 0usize;
         let mut from = 0;
-        while let Ok(Some((s, e))) = self.pattern.find_at(&haystack, from) {
+        while let Some((s, e)) = self.pattern.find_at(&haystack, from).ok()? {
             if s > len {
                 break;
             }
-            let hit = (
-                start + chars.at_byte(&haystack, s),
-                start + chars.at_byte(&haystack, e),
-            );
-            found.push(hit);
-            if e > len || s == len || hit.0 >= until {
+            let left = start + chars.at_byte(&haystack, s);
+            let right = start + chars.at_byte(&haystack, e);
+            if visit(left, right).is_break() {
+                return Some(ControlFlow::Break(()));
+            }
+            if e > len || s == len {
                 break;
             }
-            if found.len().is_multiple_of(256) && started.elapsed() > FIND_BUDGET {
+            count += 1;
+            if count.is_multiple_of(256) && started.elapsed() > FIND_BUDGET {
                 return None;
             }
             from = if e > s {
@@ -144,22 +178,47 @@ impl ModalPattern {
                 s + haystack[s..].chars().next().map_or(1, char::len_utf8)
             };
         }
-        Some(found)
+        Some(ControlFlow::Continue(()))
     }
 
-    /// 返回匹配第 `line` 行时查找的文字与该行自身的字节数：跨行的模式连同之后的若干行。
-    fn haystack(&self, text: &Content, line: usize) -> (String, usize) {
+    /// 返回查找的文字、首行的字节数和换算文档位置所需的行首偏移。`range` 从第 `line` 行内开始。
+    /// 先限定查找文字，使锚点与备选分支只按选区内的内容匹配。
+    fn haystack(
+        &self,
+        text: &Content,
+        line: usize,
+        range: Range<usize>,
+    ) -> (String, usize, CharCursor) {
+        let start = text.line_start(line);
         let content = text.line_content(line);
-        let mut haystack = content.slice().to_string();
+        let slice = content.slice();
+        let end = (range.end - start).min(slice.len_chars());
+        let from = (range.start - start).min(end);
+        let mut haystack = slice.slice(from..end).to_string();
         let len = haystack.len();
-        if self.multiline {
-            let last = (line + FIND_LINES).min(text.line_count().saturating_sub(1));
-            for next in line + 1..=last {
+        let mut chars = CharCursor::default();
+        if self.multiline && start + end < range.end && line + 1 < text.line_count() {
+            text.visit_lines(line + 1, usize::MAX, |next, pos, part| {
+                if pos > range.end {
+                    return ControlFlow::Break(());
+                }
                 haystack.push('\n');
-                haystack.push_str(&text.line_content(next).slice().to_string());
-            }
+                chars.following.push((haystack.len(), pos - range.start));
+                if range.end - pos < part.len()
+                    && let Some((at, _)) = part.char_indices().nth(range.end - pos)
+                {
+                    haystack.push_str(&part[..at]);
+                    return ControlFlow::Break(());
+                }
+                haystack.push_str(part);
+                if next == line + FIND_LINES {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
         }
-        (haystack, len)
+        (haystack, len, chars)
     }
 
     /// 返回 `from` 所在的行上起点不小于字符偏移 `from` 的第一处匹配及其各分组的位置区间。
@@ -175,12 +234,12 @@ impl ModalPattern {
         let start = text.line_start(line);
         let key = (revision, line, self.multiline);
         if held.as_ref().is_none_or(|held| held.key != key) {
-            let (haystack, len) = self.haystack(text, line);
+            let (haystack, len, chars) = self.haystack(text, line, start..text.end_pos());
             *held = Some(ModalLine {
                 key,
                 haystack,
                 len,
-                chars: CharCursor::default(),
+                chars,
             });
         }
         let ModalLine {
@@ -206,16 +265,23 @@ impl ModalPattern {
 }
 
 /// 一段文字中字节偏移与字符偏移的一组对应：换算只计上一次位置与新位置之间的字符。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 struct CharCursor {
     byte: usize,
     char: usize,
+    /// 后续各行在查找文字中的字节偏移和在原文中的相对字符偏移。
+    following: Vec<(usize, usize)>,
 }
 
 impl CharCursor {
     /// 移到 `text` 的字节偏移 `byte`，返回其字符偏移，超出时取文字的末尾。
     fn at_byte(&mut self, text: &str, byte: usize) -> usize {
         let byte = byte.min(text.len());
+        let line = self.following.partition_point(|&(at, _)| at <= byte);
+        if line > 0 {
+            let (at, pos) = self.following[line - 1];
+            return pos + text[at..byte].chars().count();
+        }
         if byte >= self.byte {
             self.char += text[self.byte..byte].chars().count();
         } else {
@@ -228,7 +294,8 @@ impl CharCursor {
     /// 移到 `text` 的字符偏移 `char`，返回其字节偏移，超出时取文字的末尾。
     fn at_char(&mut self, text: &str, char: usize) -> usize {
         if char < self.char {
-            *self = Self::default();
+            self.byte = 0;
+            self.char = 0;
         }
         let rest = &text[self.byte..];
         let ahead = rest.char_indices().nth(char - self.char);
@@ -320,6 +387,7 @@ impl Document {
         self.collapse_selections();
         let last = last.min(self.text.line_count().saturating_sub(1));
         self.selection = Selection::new(self.text.line_start(first), self.text.line_end(last));
+        self.prepare_jsx_comment();
         let Some(mut transaction) =
             self.transaction(&Command::ToggleComment, tab_width, Default::default(), None)
         else {
@@ -403,29 +471,54 @@ impl Document {
         };
         let started = Instant::now();
         let at = text.line_of(from.min(text.end_pos())).min(lines - 1);
-        let expired = |scanned: usize| scanned % 256 == 255 && started.elapsed() > FIND_BUDGET;
-        if forward {
-            for (scanned, line) in (at..lines).enumerate() {
-                let found = pattern.in_line(text, line, from, started)?;
-                if let Some(hit) = found.into_iter().find(|hit| hit.0 >= from) {
-                    return Some(hit);
+        let count = if forward { lines - at } else { at + 1 };
+        for scanned in 0..count {
+            let line = if forward { at + scanned } else { at - scanned };
+            let range = text.line_start(line)..text.end_pos();
+            let mut found = None;
+            let _ = pattern.in_line(text, line, range, started, |s, e| {
+                // 向前文查找保留起点之前的最后一次匹配，向后文查找取起点及其后的第一次匹配。
+                if (s >= from) == forward {
+                    found = Some((s, e));
                 }
-                if expired(scanned) {
-                    return None;
+                if s >= from {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
-            }
-            return None;
-        }
-        for (scanned, line) in (0..=at).rev().enumerate() {
-            let found = pattern.in_line(text, line, from, started)?;
-            if let Some(hit) = found.into_iter().rev().find(|hit| hit.0 < from) {
-                return Some(hit);
-            }
-            if expired(scanned) {
-                return None;
+            })?;
+            if found.is_some() || scanned % 256 == 255 && started.elapsed() > FIND_BUDGET {
+                return found;
             }
         }
         None
+    }
+
+    /// 只在 `range` 内查找，把每处匹配的字符起止位置交给 `visit`，直到它返回 `Break`。
+    /// 查找中断时返回 `None`。
+    pub fn visit_modal_matches(
+        &self,
+        pattern: &ModalPattern,
+        range: Range<usize>,
+        mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Option<()> {
+        let text = &self.text;
+        let started = Instant::now();
+        let first = text.line_of(range.start);
+        for line in first..text.line_count() {
+            let start = text.line_start(line).max(range.start);
+            if start >= range.end {
+                break;
+            }
+            let flow = pattern.in_line(text, line, start..range.end, started, &mut visit)?;
+            if flow.is_break() {
+                break;
+            }
+            if (line - first) % 256 == 255 && started.elapsed() > FIND_BUDGET {
+                return None;
+            }
+        }
+        Some(())
     }
 
     /// 返回 `pattern` 在 `from` 所在的行上起点不小于 `from` 的第一处匹配及其各分组的位置区间。

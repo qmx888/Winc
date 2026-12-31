@@ -12,6 +12,7 @@ use super::asks::{self, Ask};
 use super::assets::{self, MAX_ASSETS};
 use super::badges::{self, BadgeUpdate};
 use super::commands;
+use super::commit;
 use super::diagnostics::{self, DiagnosticsUpdate};
 use super::diffs;
 use super::files;
@@ -67,12 +68,15 @@ pub(super) const MAX_INTEGER: f64 = 9_007_199_254_740_991.0;
 pub(super) const MAX_TITLE: usize = 80;
 /// `winc/setColors` 中最多的颜色段数。
 const MAX_COLORS: usize = 100_000;
+/// 页面为选中文字的右键菜单添加的菜单项的最大数量。
+const MAX_SELECTION_ITEMS: usize = 8;
 /// `winc/setColors` 中最多的种类数。
 const MAX_COLOR_KINDS: usize = 64;
 
 /// 页面节点的类型，与 [`Reader`] 接受的类型一致，在 `winc/initialize` 中告知插件。
 pub(super) const NODE_TYPES: &[&str] = &[
     "documentView",
+    "canvas",
     "heading",
     "text",
     "separator",
@@ -94,6 +98,7 @@ pub(super) const NODE_TYPES: &[&str] = &[
     "animation",
     "box",
     "tabs",
+    "tree",
 ];
 
 /// 处理一条插件发来的通知的函数。
@@ -122,12 +127,14 @@ const NOTIFICATIONS: &[(&str, Handler)] = &[
     ("winc/setColors", set_colors),
     ("winc/setStatus", status::set_status),
     ("winc/setBadge", badges::set_badge),
+    ("winc/redrawCanvas", super::views::canvas_redraw),
     ("winc/watchSelection", selection::watch_selection),
     ("winc/postMessage", mailbox::post_message),
     ("winc/setFileMarks", marks::set_file_marks),
     ("winc/setLineMarks", marks::set_line_marks),
     ("winc/setDecorations", annotations::set_decorations),
     ("winc/setDiagnostics", diagnostics::set_diagnostics),
+    ("winc/setGhostText", super::ghost::set_ghost_text),
 ];
 
 /// 读取一条插件发来的请求的参数的函数。
@@ -139,6 +146,8 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/reveal", |params| navigate(params, false)),
     ("winc/getEditor", get_editor),
     ("winc/applyEdit", apply_edit),
+    ("winc/setSelection", selection::set_selection),
+    ("winc/scrollEditor", selection::scroll_editor),
     ("winc/run", host::run),
     ("winc/openTerminal", terminals::open),
     ("winc/terminalOutput", terminals::output),
@@ -147,6 +156,8 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/releaseTerminal", terminals::release),
     ("winc/showTerminal", terminals::show),
     ("winc/closeTerminal", terminals::close),
+    ("winc/listTerminals", |_| Ok(terminals::list())),
+    ("winc/pasteTerminalText", terminals::paste),
     ("winc/readFile", host::read_file),
     ("winc/writeFile", host::write_file),
     ("winc/getBaseline", super::buffers::get_baseline),
@@ -158,6 +169,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/chooseFile", asks::choose_file),
     ("winc/showDiff", diffs::show_diff),
     ("winc/openFolder", folders::open_folder),
+    ("winc/showPage", super::show_page::show_page),
     ("winc/getSymbols", symbols::get_symbols),
     ("winc/getSecret", secrets::get_secret),
     ("winc/getProjects", projects::get_projects),
@@ -167,6 +179,9 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/runCommand", commands::run_command),
     ("winc/sendKeys", commands::send_keys),
     ("winc/getKeymap", commands::get_keymap),
+    ("winc/getPageSelection", get_page_selection),
+    ("winc/getCommitMessage", commit::get),
+    ("winc/setCommitMessage", commit::set),
 ];
 
 mod capabilities;
@@ -214,8 +229,14 @@ pub(super) enum Reason {
     ManySnippets,
     /// `winc/applyEdit` 中设置了 `snippet` 的修改，其 `text` 不是有效的代码片段语法。
     BadSnippet,
+    /// `winc/setSelection` 的选区中 `field` 所指的位置在文本之外。
+    SelectionOutside(&'static str),
     /// `winc/putImage` 的图片超过上限，值为图片的字节数和上限。
     ImageTooLarge { length: usize, limit: usize },
+    /// `winc/setGhostText` 的建议文字超过上限，值为字节数和上限。
+    GhostTooLarge { length: usize, limit: usize },
+    /// `winc/setGhostText` 的建议行数超过上限，值为行数和上限。
+    GhostTooManyLines { lines: usize, limit: usize },
 }
 
 impl Reason {
@@ -256,10 +277,27 @@ impl Reason {
             Self::EditsOverlap => t!("plugin-log-code-edits-overlap").to_owned(),
             Self::ManySnippets => t!("plugin-log-code-edits-many-snippets").to_owned(),
             Self::BadSnippet => t!("plugin-log-code-edit-bad-snippet").to_owned(),
+            Self::SelectionOutside(field) => {
+                t!("plugin-log-code-selection-outside", field = *field)
+            }
             Self::ImageTooLarge { length, limit } => {
                 t!(
                     "plugin-log-code-image-too-large",
                     length = *length,
+                    limit = *limit
+                )
+            }
+            Self::GhostTooLarge { length, limit } => {
+                t!(
+                    "plugin-log-code-ghost-too-large",
+                    length = *length,
+                    limit = *limit
+                )
+            }
+            Self::GhostTooManyLines { lines, limit } => {
+                t!(
+                    "plugin-log-code-ghost-too-many-lines",
+                    lines = *lines,
                     limit = *limit
                 )
             }
@@ -332,10 +370,10 @@ pub(super) enum Inbound {
         line: Option<usize>,
         /// 从 1 起的列号。
         column: Option<usize>,
-        /// 是否总在文本编辑器中打开（`view` 为 `"text"`），否则按文件树中打开的方式打开。
-        text: bool,
+        /// 打开的方式。
+        how: Opens,
     },
-    /// 把页面 `page` 上输入框 `id` 的文字换成 `value`。
+    /// 把页面 `page` 上输入框 `id` 的文字换成 `value`，或在光标处插入 `value`。
     SetInput {
         /// 插件内的页面标识。
         page: String,
@@ -343,8 +381,8 @@ pub(super) enum Inbound {
         tab: Option<u64>,
         /// 输入框标识。
         id: String,
-        /// 新的文字。
-        value: String,
+        /// 新的文字，以及是否只替换选区（没有选区时在光标处插入）。
+        value: (String, bool),
     },
     /// 插件为文档 `document` 的版本 `revision` 给出的颜色，替换它此前给出的颜色。
     SetColors {
@@ -363,6 +401,15 @@ pub(super) enum Inbound {
     SetStatus(StatusUpdate),
     /// 设置或去掉侧栏页面图标上的提示点。
     SetBadge(BadgeUpdate),
+    /// 要求重新绘制页面 `page` 上的画布 `id`。
+    RedrawCanvas {
+        /// 插件内的页面标识。
+        page: String,
+        /// 只针对这个编号的标签，`None` 时为页面的每个标签。
+        tab: Option<u64>,
+        /// 画布标识。
+        id: String,
+    },
     /// 发给其他窗口中同一插件的进程的消息。
     PostMessage(super::mailbox::Post),
     /// 开启或关闭 `winc/selectionChanged`。
@@ -388,6 +435,8 @@ pub(super) enum Inbound {
     SetLineMarks(marks::LineMarksUpdate),
     /// 文档中各行的标注。
     SetDecorations(NotesUpdate),
+    /// 文档的幽灵文本建议。
+    SetGhostText(super::ghost::GhostUpdate),
     /// 各文件的问题。
     SetDiagnostics(DiagnosticsUpdate),
     /// 方法不在 [`REQUESTS`] 中的请求。
@@ -587,6 +636,20 @@ fn render(params: &Json, icons: &PageIcons) -> Result<Inbound, Reason> {
         return Err(bad("nodes"));
     }
     tree.wide = params.get("width").and_then(Json::as_str) == Some("wide");
+    tree.selection_menu = match params.get("selectionMenu") {
+        None | Some(Json::Null) => Arc::default(),
+        Some(items) => (items.as_array())
+            .filter(|items| items.len() <= MAX_SELECTION_ITEMS)
+            .and_then(|items| {
+                let item = |item: &Json| {
+                    let id = item.get("id")?.as_str().filter(|id| valid_id(id))?;
+                    let text = plain(item.get("text")?.as_str()?, MAX_TITLE, false);
+                    Some((id.to_owned(), text))
+                };
+                items.iter().map(item).collect()
+            })
+            .ok_or_else(|| bad("selectionMenu"))?,
+    };
     Ok(Inbound::Render {
         page: page.to_owned(),
         tab,
@@ -626,7 +689,7 @@ fn update(params: &Json, icons: &PageIcons) -> Result<Inbound, Reason> {
 }
 
 /// 读取可选的标签编号 `tab`：没有或为 `null` 时为 `Some(None)`，不是非负整数时为 `None`。
-fn read_tab(params: &Json) -> Option<Option<u64>> {
+pub(super) fn read_tab(params: &Json) -> Option<Option<u64>> {
     match params.get("tab") {
         None | Some(Json::Null) => Some(None),
         value => integer(value, 0.0, MAX_INTEGER).map(Some),
@@ -740,11 +803,12 @@ fn set_input(params: &Json) -> Result<Inbound, Reason> {
     if value.chars().nth(MAX_FIELD_TEXT).is_some() {
         return Err(bad("value"));
     }
+    let insert = params.get("insert").and_then(Json::as_bool) == Some(true);
     Ok(Inbound::SetInput {
         page: page.to_owned(),
         tab,
         id: id.to_owned(),
-        value: input_text(value, true),
+        value: (input_text(value, true), insert),
     })
 }
 
@@ -866,19 +930,42 @@ fn open_file(params: &Json) -> Result<Inbound, Reason> {
         file,
         line: position("line")?,
         column: position("column")?,
-        text,
+        how: Opens {
+            text,
+            read_only: optional_bool(params, "winc/openFile", "readOnly")?.unwrap_or(false),
+            beside: optional_bool(params, "winc/openFile", "beside")?.unwrap_or(false),
+            workspace: match params.get("origin") {
+                None | Some(Json::Null) => false,
+                Some(Json::String(origin)) if origin == "workspace" => true,
+                Some(_) => return Err(bad("origin")),
+            },
+        },
     })
+}
+
+/// `winc/openFile` 打开文件的方式。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Opens {
+    /// 是否总在文本编辑器中打开（`view` 为 `"text"`），否则按文件树中打开的方式打开。
+    pub(super) text: bool,
+    /// 新开的文本标签是否设为只读。
+    pub(super) read_only: bool,
+    /// 是否在旁边的窗格中打开，只有一个窗格时向右拆分。
+    pub(super) beside: bool,
+    /// 项目外的文件是否使用当前项目的语言服务器，并且不记入最近打开的文件。
+    pub(super) workspace: bool,
 }
 
 /// Winc 应答的请求及其参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Request {
-    /// 定位页面节点，未指定光标方向时只滚动。
+    /// 定位页面节点，未指定光标方向时只滚动，`top` 为真时滚到顶端。
     Navigate {
         page: String,
         tab: Option<u64>,
         id: String,
         end: Option<bool>,
+        top: bool,
     },
     /// `winc/getEditor`：读取当前文本文档，`text` 为假时不带全文。
     GetEditor {
@@ -887,6 +974,10 @@ pub(super) enum Request {
     },
     /// `winc/applyEdit`：修改文本文档。
     ApplyEdit(EditRequest),
+    /// `winc/setSelection`：设置文本文档的选区。
+    SetSelection(selection::SelectionRequest),
+    /// `winc/scrollEditor`：滚动文本文档，不改变光标和选区。
+    ScrollEditor(selection::ScrollRequest),
     /// `winc/openFolder`：打开文件夹。
     OpenFolder {
         /// 插件给出的位置。
@@ -894,6 +985,22 @@ pub(super) enum Request {
         /// 是否在新窗口打开。
         new_window: bool,
     },
+    /// `winc/showPage`：显示插件自己的页面。
+    ShowPage {
+        /// 页面的标识。
+        page: String,
+        /// 是否把键盘焦点交给页面。
+        focus: bool,
+    },
+    /// `winc/getPageSelection`：读取插件自己的页面中选中的文字。
+    PageSelection {
+        /// 页面的标识。
+        page: String,
+        /// 只读取这个编号的标签，`None` 时取有选中文字的一个。
+        tab: Option<u64>,
+    },
+    /// `winc/getCommitMessage` 与 `winc/setCommitMessage`：值为要写入的文字，读取时为 `None`。
+    CommitMessage(Option<String>),
     /// `winc/getSecret`：读取这个标识的机密设置。
     Secret(String),
     /// `winc/watchFiles`：按这些模式告知文件变化，`None` 时停止。
@@ -975,12 +1082,32 @@ fn navigate(params: &Json, focus: bool) -> Result<Request, Reason> {
     } else {
         None
     };
+    let top = match params.get("place") {
+        None | Some(Json::Null) => false,
+        Some(Json::String(place)) if place == "top" && !focus => true,
+        Some(_) => return Err(bad("place")),
+    };
     Ok(Request::Navigate {
         page,
         tab: read_tab(params).ok_or_else(|| bad("tab"))?,
         id,
         end,
+        top,
     })
+}
+
+/// 读取 `winc/getPageSelection` 的参数。
+fn get_page_selection(params: &Json) -> Result<Request, Reason> {
+    let bad = |field| Reason::BadParams {
+        method: "winc/getPageSelection",
+        field,
+    };
+    let page = (params.get("page").and_then(Json::as_str))
+        .filter(|page| !page.is_empty())
+        .ok_or_else(|| bad("page"))?
+        .to_owned();
+    let tab = read_tab(params).ok_or_else(|| bad("tab"))?;
+    Ok(Request::PageSelection { page, tab })
 }
 
 /// 读取 `winc/getEditor` 的参数，可选的 `text` 为假时不返回全文。

@@ -506,17 +506,11 @@ impl App {
         {
             self.git.blame.drop_key(key);
         }
-        // 工作区追溯依赖仓库 `HEAD`：`HEAD` 变化（提交、撤销提交、变基、切换分支等）时丢弃过时的
-        // 后台任务，并立即安排重算（保留旧结果直到新结果到达，避免界面闪烁）。
+        // 丢弃基于旧 HEAD 的后台任务，保留上一次的结果直到重新算好。
         if let Some(pending) = self.git.blame.computing.get(&key)
             && self.blame_head_stale(&pending.source, &pending.head)
         {
             self.git.blame.computing.remove(&key);
-        }
-        if let Some(entry) = self.git.blame.data.get(&key)
-            && self.blame_head_stale(&entry.source, &entry.head)
-        {
-            self.git.blame.due.insert(key, Instant::now());
         }
         let Some((rope, revision)) = self.blame_text(key) else {
             if let BlameKey::Doc(id) = key {
@@ -527,16 +521,26 @@ impl App {
         if let Some(entry) = self.git.blame.data.get_mut(&key)
             && entry.revision != revision
         {
-            entry.blame = Arc::new(shifted(&entry.blame, &entry.text, &rope));
+            shift_blame(Arc::make_mut(&mut entry.blame), &entry.text, &rope);
             entry.text = rope.clone();
             entry.revision = revision;
             self.git.blame.due.insert(key, Instant::now() + BLAME_IDLE);
+            return;
         }
-        let due = match self.git.blame.due.get(&key) {
-            Some(at) => Instant::now() >= *at,
-            None => !self.git.blame.data.contains_key(&key),
-        };
-        if !due || self.git.blame.computing.contains_key(&key) {
+        if self.git.blame.computing.contains_key(&key) {
+            return;
+        }
+        // HEAD 变化时直接重算，不在每次绘制时重新安排已到期的计时。
+        let due = self
+            .git
+            .blame
+            .due
+            .get(&key)
+            .is_some_and(|&at| at <= Instant::now());
+        if !due
+            && let Some(entry) = self.git.blame.data.get(&key)
+            && !self.blame_head_stale(&entry.source, &entry.head)
+        {
             return;
         }
         let Some(source) = self.blame_source(key) else {
@@ -548,6 +552,7 @@ impl App {
             && matches!(source.version, BlameVersion::Worktree(_))
             && self.blame_untracked(&source.root, &source.path)
         {
+            self.git.blame.drop_key(key);
             return;
         }
         self.git.blame.due.remove(&key);
@@ -563,9 +568,12 @@ impl App {
         } else {
             None
         };
-        let head = matches!(source.version, BlameVersion::Worktree(_))
-            .then(|| self.blame_head(&source.root))
-            .flatten();
+        let head = if matches!(source.version, BlameVersion::Worktree(_)) {
+            self.status_in(&source.root, |status| status.oid.clone())
+                .flatten()
+        } else {
+            None
+        };
         let source = Arc::new(source);
         self.git.blame.computing.insert(
             key,
@@ -591,15 +599,12 @@ impl App {
         });
     }
 
-    /// 返回仓库 `root` 当前已知的 `HEAD` 提交号；尚未读到状态或空仓库时为 `None`。
-    fn blame_head(&self, root: &Path) -> Option<String> {
-        self.status_in(root, |s| s.oid.clone()).flatten()
-    }
-
-    /// 工作区追溯对应的仓库 `HEAD` 是否已与缓存/任务记录的不同。
+    /// 工作区追溯记录的 `HEAD` 是否已过期。绘制时只比较提交号，不复制字符串。
     fn blame_head_stale(&self, source: &BlameSource, head: &Option<String>) -> bool {
         matches!(source.version, BlameVersion::Worktree(_))
-            && self.blame_head(&source.root) != *head
+            && self
+                .status_in(&source.root, |status| status.oid != *head)
+                .unwrap_or(head.is_some())
     }
 
     /// 仓库状态刷新后，重新计算 `HEAD` 已变化的工作区追溯（含当前行追溯与逐行追溯栏）。
@@ -611,17 +616,16 @@ impl App {
             }
         }
         for (&key, entry) in &self.git.blame.data {
-            if self.blame_head_stale(&entry.source, &entry.head) && !stale.contains(&key) {
+            // 已按新 HEAD 计算中的任务不因缓存过期而重新启动。
+            if !self.git.blame.computing.contains_key(&key)
+                && self.blame_head_stale(&entry.source, &entry.head)
+            {
                 stale.push(key);
             }
         }
-        let now = Instant::now();
         for key in stale {
             self.git.blame.computing.remove(&key);
-            self.git.blame.due.insert(key, now);
-            if self.blame_wanted(key) {
-                self.update_blame_of(key);
-            }
+            self.update_blame_of(key);
         }
     }
 
@@ -690,11 +694,9 @@ impl App {
             .filter(|&(_, &at)| now >= at)
             .map(|(&key, _)| key)
             .collect();
-        for &key in &ready {
-            self.update_blame_of(key);
-        }
-        // 需要结果却没有开始计算的到期项不再保留，暂时不需要结果的留到再次需要时计算。
         for key in ready {
+            self.update_blame_of(key);
+            // 需要结果却没有开始计算的到期项不再保留，暂时不需要结果的留到再次需要时计算。
             let expired = self.git.blame.due.get(&key).is_some_and(|&at| at <= now);
             if expired && self.blame_wanted(key) {
                 self.git.blame.due.remove(&key);
@@ -957,11 +959,11 @@ pub(crate) fn blame_time(commit: &BlameCommit, now: i64) -> String {
     display_at(commit.time + commit.offset, commit.time, now)
 }
 
-/// 返回文本从 `old` 变为 `new` 后平移得到的逐行追溯。
+/// 文本从 `old` 变为 `new` 后同步移动逐行追溯记录。
 ///
 /// 首尾未变的行沿用 `blame` 中的提交，中间修改过的行记为「未提交」。只按整行比较首尾相同的
 /// 部分，不运行 `git`；行数随改动增减。`git` 不追溯末尾换行符之后的空行，此处同样不补。
-fn shifted(blame: &Blame, old: &Rope, new: &Rope) -> Blame {
+fn shift_blame(blame: &mut Blame, old: &Rope, new: &Rope) {
     let (old_n, new_n) = (old.len_lines(), new.len_lines());
     let (old_len, new_len) = (old.len_bytes(), new.len_bytes());
     let same = same_bytes(old, new, false);
@@ -980,37 +982,31 @@ fn shifted(blame: &Blame, old: &Rope, new: &Rope) -> Blame {
     let tail = lines_from(old, old_len - same)
         .min(lines_from(new, new_len - same))
         .min(old_n.min(new_n) - head);
-    let mut commits = blame.commits.clone();
-    let uncommitted = match commits.iter().position(|c| c.uncommitted) {
+    let uncommitted = match blame.commits.iter().position(|c| c.uncommitted) {
         Some(i) => i,
         None => {
-            commits.push(BlameCommit {
+            blame.commits.push(BlameCommit {
                 uncommitted: true,
                 ..BlameCommit::default()
             });
-            commits.len() - 1
+            blame.commits.len() - 1
         }
     } as u32;
-    let row = |line: usize| {
-        let commit = blame.lines.get(line).copied().unwrap_or(uncommitted);
-        let origin = blame.origins.get(line).copied().unwrap_or_default();
-        (commit, origin)
-    };
-    let (lines, origins) = (0..head)
-        .map(row)
-        .chain(std::iter::repeat_n(
-            (uncommitted, Default::default()),
-            new_n - head - tail,
-        ))
-        .chain((old_n - tail..old_n).map(row))
-        .take((blame.lines.len() + new_n).saturating_sub(old_n))
-        .unzip();
-    Blame {
-        commits,
-        lines,
-        origins,
-        files: blame.files.clone(),
-    }
+
+    // 末尾没有追溯记录的行数保持不变，提交编号和历史位置同步替换。
+    let missing = old_n.saturating_sub(blame.lines.len());
+    let len = new_n.saturating_sub(missing);
+    let start = head.min(blame.lines.len()).min(len);
+    let changed = start..(old_n - tail).min(blame.lines.len());
+    let count = (new_n - tail).min(len) - start;
+    blame
+        .lines
+        .splice(changed.clone(), std::iter::repeat_n(uncommitted, count));
+    blame
+        .origins
+        .splice(changed, std::iter::repeat_n(Default::default(), count));
+    blame.lines.truncate(len);
+    blame.origins.truncate(len);
 }
 
 /// 返回两份文本开头（`back` 为真时是末尾）相同的字节数，按块比较。

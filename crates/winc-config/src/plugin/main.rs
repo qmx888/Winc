@@ -17,7 +17,8 @@ use super::keys::{COMPLETION_FIELDS, FORMATTING_FIELDS, MAIN_FIELDS, PAGE_FIELDS
 use super::scope::Scope;
 use super::snippets::split_owned;
 use super::{
-    ContextVariable, KeybindingTarget, Platform, Platforms, Plugin, Reference, references, written,
+    ContextVariable, KeybindingTarget, Platform, Platforms, Plugin, Reference, When, references,
+    written,
 };
 
 pub use binaries::{Arch, Binary, BinaryEntry};
@@ -31,7 +32,7 @@ pub const MAX_DOCUMENT_LANGUAGES: usize = 64;
 /// `main.completion.triggerCharacters` 最多列出的字符数。
 pub const MAX_COMPLETION_TRIGGERS: usize = 16;
 
-/// 单个页面的 `opens` 最多列出的文件名模式数。
+/// 单个页面的 `opens` 和 `main.documentPatterns` 各自最多列出的文件名模式数。
 pub const MAX_PAGE_OPENS: usize = 32;
 
 /// 插件的主进程。
@@ -45,8 +46,10 @@ pub struct MainProcess {
     pub files: Vec<PathBuf>,
     /// 进程可运行的系统。
     pub platforms: Platforms,
-    /// 进程跟踪的文本文档的语言标识，`*` 表示所有语言。为空时不跟踪文档。
+    /// 进程跟踪的文本文档的语言标识，`*` 表示所有语言。为空时不按语言跟踪文档。
     pub documents: Vec<String>,
+    /// 限定所跟踪文档的文件名模式。`documents` 为空时跟踪符合模式的所有文档，为空时不限文件名。
+    pub document_patterns: Vec<String>,
     /// 按系统与架构声明的预编译程序，没有声明时为空。
     pub binaries: Vec<BinaryEntry>,
     /// 进程参与补全列表的声明，没有声明时为 `None`。
@@ -97,10 +100,14 @@ pub struct Page {
     /// 由这个页面打开的文件的文件名模式，`*` 匹配任意多个字符，`?` 匹配一个字符。为空时页面
     /// 不打开文件。
     pub opens: Vec<String>,
+    /// 是否只在“打开方式”中列出，而不作为 `opens` 所匹配文件的默认打开方式。
+    pub open_with_only: bool,
     /// 作为源文档的预览时使用的条件。
     pub preview: Option<Preview>,
     /// 是否显示在侧栏。
     pub sidebar: bool,
+    /// 侧栏页面显示图标的条件：项目中存在其中之一的路径，`None` 时总是显示。
+    pub project_files: Option<Vec<String>>,
     /// 是否作为收缩栏显示在文件视图底部。
     pub section: bool,
     /// 是否显示在编辑区右边的面板。
@@ -126,6 +133,7 @@ pub(super) fn read(
         settings: &[],
         inputs: &[],
         problem_patterns: &[],
+        picker: false,
     };
     let mut notes = Vec::new();
     let parsed = MainProcess::parse(item, &scope, &mut notes);
@@ -159,6 +167,9 @@ impl MainProcess {
                 let mut rules = Vec::new();
                 if !page.opens.is_empty() {
                     rules.push(("opens", patterns(&page.opens)));
+                    if page.open_with_only {
+                        rules.push(("openWithOnly", Json::Bool(true)));
+                    }
                 }
                 if let Some(preview) = &page.preview {
                     rules.push((
@@ -177,6 +188,9 @@ impl MainProcess {
             ("commands", Json::object(commands)),
             ("documents", patterns(&self.documents)),
         ];
+        if !self.document_patterns.is_empty() {
+            fields.push(("documentPatterns", patterns(&self.document_patterns)));
+        }
         if let Some(completion) = &self.completion {
             fields.push((
                 "completion",
@@ -260,12 +274,15 @@ impl MainProcess {
             line
         };
         let documents = read_documents(item).map_err(|issue| issue.at("documents"))?;
+        let document_patterns =
+            read_patterns(item, "documentPatterns").map_err(|i| i.at("documentPatterns"))?;
         let binaries = binaries::read(item, platforms, notes).map_err(|i| i.at("binaries"))?;
         let completion = read_completion(item, notes).map_err(|i| i.at("completion"))?;
         let formatting = read_formatting(item, notes).map_err(|i| i.at("formatting"))?;
         let worktrees = optional_bool(item, "worktrees")?.unwrap_or_default();
         let messages = optional_bool(item, "messages")?.unwrap_or_default();
         if let Some(spec) = &completion
+            && (!documents.is_empty() || document_patterns.is_empty())
             && !documents.iter().any(|lang| lang == "*")
             && let Some((index, missing)) = spec
                 .languages
@@ -284,6 +301,7 @@ impl MainProcess {
             files: read_files(item).map_err(|issue| issue.at("files"))?,
             platforms,
             documents,
+            document_patterns,
             binaries,
             completion,
             formatting,
@@ -656,13 +674,27 @@ impl Page {
         if (sidebar || section || panel || dock || preview.is_some()) && !opens.is_empty() {
             return Err(Issue::from(Reason::Exclusive("where")).at("opens"));
         }
+        let open_with_only = optional_bool(item, "openWithOnly")? == Some(true);
+        if open_with_only && opens.is_empty() {
+            return Err(Issue::from(Reason::Requires("opens")).at("openWithOnly"));
+        }
+        let project_files = When::parse_project_files(item, notes)?;
+        if project_files.is_some() && !sidebar {
+            let reason = match place {
+                Some(_) => Reason::Exclusive("where"),
+                None => Reason::Requires("where"),
+            };
+            return Err(Issue::from(reason).at("when"));
+        }
         let icon = (item.get("icon").map(button_icon).transpose()).map_err(|i| i.at("icon"))?;
         Ok(Self {
             id,
             title,
             opens,
+            open_with_only,
             preview,
             sidebar,
+            project_files,
             section,
             panel,
             dock,
@@ -789,16 +821,23 @@ pub(super) struct Own<'a> {
     pub main: bool,
     /// 本插件有效的页面。
     pub pages: &'a [Page],
+    /// 本插件有效的快速打开来源。
+    pub pickers: &'a [super::PickerProvider],
 }
 
 impl Own<'_> {
-    /// 检查 `page:` 与 `main:` 目标指向本插件，页面已声明，主进程有效。其他目标不检查。
+    /// 检查 `page:`、`main:` 与 `picker:` 目标指向本插件，页面和来源已声明，主进程有效。
+    /// 其他目标不检查。
     pub fn check(&self, target: &KeybindingTarget) -> Result<(), Issue> {
         let fail = |reason: Reason| Err(Issue::from(reason).at("command"));
         match target {
             KeybindingTarget::Page(id) => match self.local(id, "page:") {
                 Some(page) if self.pages.iter().any(|each| each.id == page) => Ok(()),
                 _ => fail(Reason::UnknownPage(id.clone())),
+            },
+            KeybindingTarget::Picker(id) => match self.local(id, "picker:") {
+                Some(picker) if self.pickers.iter().any(|each| each.id == picker) => Ok(()),
+                _ => fail(Reason::UnknownPicker(id.clone())),
             },
             KeybindingTarget::Main(id) => match self.local(id, "main:") {
                 None => fail(Reason::UnknownMain(id.clone())),

@@ -13,7 +13,6 @@ use winc_syntax::{Highlighter, Language};
 
 use crate::Document;
 use crate::document::Measured;
-use crate::editing::folding::Tracked;
 
 /// 编辑命令推算行首状态时最多推算的行数：超出时，查找内嵌代码的语言按整个文件的语言，判断
 /// 结束引号按不在字符串中。
@@ -191,7 +190,7 @@ pub enum Command {
     /// 按排版方式美化或压缩 JSON。
     ///
     /// 转换各个选区；没有选区时转换整个文件（文件是一个 JSON 值时），
-    /// 否则转换光标所在行中包住光标的 JSON。无法转换的选区不变，原因见 [`Document::json_problem`]。
+    /// 否则转换光标所在行中包住光标的 JSON。无法转换的选区不变，原因见 [`Document::json_output_bytes`]。
     ReformatJson(JsonLayout),
     /// 跳到配对的括号（`⇧⌘\`）。
     JumpToBracket,
@@ -250,6 +249,15 @@ impl Command {
 }
 
 impl Document {
+    /// 撤销或重做命令将处理的事务，其他命令返回 `None`。
+    pub fn history_transaction(&self, command: &Command) -> Option<&Transaction> {
+        match command {
+            Command::Undo => self.history.upcoming().0,
+            Command::Redo => self.history.upcoming().1,
+            _ => None,
+        }
+    }
+
     /// 在文档上执行 `command`，括号和引号的自动配对全部开启。
     ///
     /// `page_lines` 是翻页命令一次移动的行数（行），`tab_width` 是制表符宽度（列）。只读文档
@@ -271,6 +279,11 @@ impl Document {
             return;
         }
 
+        if command == Command::ExpandSelection {
+            self.expand_selections(&[], false);
+            return;
+        }
+
         // 移动选区的命令记下移动前的选区，供光标撤销（`⌘U`）退回。
         if !command.is_edit() {
             self.record_cursors();
@@ -281,12 +294,73 @@ impl Document {
             return;
         }
 
+        if command == Command::ToggleComment {
+            self.prepare_jsx_comment();
+        }
+
         // `Command::Duplicate` 的事务已包含全部选区。
         let whole = matches!(command, Command::Undo | Command::Redo | Command::Duplicate);
         if self.has_cursors() && !whole {
             self.execute_each(command, page_lines, tab_width, auto_pairs);
         } else {
             self.execute_one(command, page_lines, tab_width, auto_pairs);
+        }
+    }
+
+    /// 扩大各个选区。
+    ///
+    /// `syntax` 是各选区处的语法结构（字符偏移），取其中最窄的一个，没有更宽的结构时按文本扩大。
+    /// 没有选中文本时先选中光标所在的词。`block` 为真时光标占一个字符，扩大的结果多于该字符。
+    pub fn expand_selections(&mut self, syntax: &[Vec<(usize, usize)>], block: bool) {
+        self.record_cursors();
+        self.goal_cell = None;
+        // 光标或选区被其他操作改动过，此前记录的扩大层级作废。
+        let before = self.selection;
+        if self.grown.last().map(|&(_, to)| to) != Some(before) {
+            self.grown.clear();
+        }
+        let (mut all, primary) = self.selections();
+        for (i, selection) in all.iter_mut().enumerate() {
+            let ranges = syntax.get(i).map_or(&[][..], Vec::as_slice);
+            let Some(mut next) = self.wider(*selection, ranges) else {
+                continue;
+            };
+            let at = selection.from();
+            let cell = Selection::new(at, movement::next_grapheme(&self.text, at));
+            if block && selection.is_empty() && next == cell {
+                next = self.wider(next, ranges).unwrap_or(next);
+            }
+            *selection = next;
+        }
+        let next = all[primary];
+        if self.has_cursors() {
+            self.set_selections(all, primary);
+            self.grown.clear();
+        } else if next != before {
+            self.grown.push((before, next));
+            self.selection = next;
+        }
+    }
+
+    /// 返回比 `selection` 宽的最窄范围，规则见 [`Self::expand_selections`]。
+    fn wider(&mut self, selection: Selection, syntax: &[(usize, usize)]) -> Option<Selection> {
+        let (from, to) = (selection.from(), selection.to());
+        let syntax = (syntax.iter())
+            .filter(|&&(a, b)| a <= from && to <= b && (a, b) != (from, to))
+            .min_by_key(|&&(a, b)| b - a)
+            .map(|&(a, b)| Selection::new(a, b));
+        if syntax.is_some() && !selection.is_empty() {
+            return syntax;
+        }
+        let quoted = self.highlighter.quoted_brackets(&self.text);
+        let text = transform::expand_selection(&self.text, selection, quoted);
+        match (syntax, text) {
+            (Some(syntax), Some(text))
+                if text.to() - text.from() >= syntax.to() - syntax.from() =>
+            {
+                Some(syntax)
+            }
+            (syntax, text) => text.or(syntax),
         }
     }
 
@@ -316,17 +390,6 @@ impl Document {
         self.goal_cell = None;
 
         match command {
-            Command::ExpandSelection => {
-                // 光标或选区被其他操作改动过，此前记录的扩大层级作废。
-                if self.grown.last().map(|&(_, to)| to) != Some(self.selection) {
-                    self.grown.clear();
-                }
-                if let Some(next) = transform::expand_selection(&self.text, self.selection) {
-                    self.grown.push((self.selection, next));
-                    self.selection = next;
-                }
-                return;
-            }
             Command::ShrinkSelection => {
                 match self.grown.pop() {
                     Some((before, to)) if to == self.selection => self.selection = before,
@@ -351,26 +414,14 @@ impl Document {
         match command {
             Command::Undo | Command::Redo => {
                 let undo = command == Command::Undo;
-                let (back, forward) = self.history.upcoming();
-                let next = if undo { back } else { forward };
+                let next = self.history_transaction(&command);
                 let measured = next.and_then(|t| self.measure_change(&t.changes, undo));
-                let mut text = Tracked {
-                    text: &mut self.text,
-                    folds: &mut self.folds,
-                    bookmarks: &mut self.bookmarks,
-                    whole: &mut self.whole,
-                    marks: &mut self.marks,
-                    parked: &mut self.parked,
-                    lsp: &mut self.lsp,
-                    inlays: &mut self.inlays,
-                    run: &mut self.run,
-                    snippet: &mut self.snippet_edits,
-                    hold: false,
-                };
+                let kind = next.map_or(EditKind::Other, |t| t.kind);
+                let (mut text, history) = self.tracked(kind, false);
                 let result = if undo {
-                    self.history.undo(&mut text)
+                    history.undo(&mut text)
                 } else {
-                    self.history.redo(&mut text)
+                    history.redo(&mut text)
                 };
                 drop(text);
                 if let Some(version) = result.as_ref().and_then(|r| r.replaced) {
@@ -381,6 +432,13 @@ impl Document {
             command if command.is_edit() => {
                 if let Some(transaction) = self.transaction(&command, tab_width, auto_pairs, None) {
                     self.apply(transaction);
+                }
+            }
+            Command::JumpToBracket => {
+                let quoted = self.highlighter.quoted_brackets(&self.text);
+                let target = transform::jump_to_bracket(&self.text, self.selection.head, quoted);
+                if let Some(target) = target {
+                    self.selection = Selection::point(target);
                 }
             }
             command => {
@@ -419,6 +477,7 @@ impl Document {
         // CSV 按列对齐显示时，按绘制出的列位置上下移动，保持在同一列。内联提示和色块的宽度因行
         // 而异。这些情况按各行自己的显示列换算。
         let (pos, goal) = if self.columns(tab_width).is_some()
+            || self.has_non_ascii_text()
             || !self.inlays.is_empty()
             || self.shows_whole_line(line)
             || self.shows_whole_line(line.saturating_add_signed(delta))
@@ -445,14 +504,20 @@ impl Document {
     /// 的规则见 [`movement::vertical`]。
     fn indexed_vertical(&self, delta: isize, tab_width: usize) -> (usize, usize) {
         let (line, col) = self.text.pos_to_line_col(self.selection.head);
-        let goal = (self.goal_cell).unwrap_or_else(|| self.col_to_x(line, col, tab_width));
+        let goal = self.goal_cell.unwrap_or_else(|| {
+            self.visual_row(line, tab_width)
+                .map_or_else(|| self.col_to_x(line, col, tab_width), |row| row.x_of(col))
+        });
         let Some(target) = line.checked_add_signed(delta) else {
             return (0, goal);
         };
         if target >= self.text.line_count() {
             return (self.text.end_pos(), goal);
         }
-        let col = self.x_to_col(target, goal, tab_width);
+        let col = self.visual_row(target, tab_width).map_or_else(
+            || self.x_to_col(target, goal, tab_width),
+            |row| row.col_at(goal),
+        );
         let pos = self.text.line_col_to_pos(target, col);
         (movement::snap_to_grapheme(&self.text, pos), goal)
     }
@@ -533,10 +598,18 @@ impl Document {
             Command::DocStart { extend } => sel.moved_to(0, extend),
             Command::DocEnd { extend } => sel.moved_to(text.end_pos(), extend),
             Command::SelectAll => Selection::new(0, text.end_pos()),
-            Command::JumpToBracket => {
-                transform::jump_to_bracket(text, sel.head).map_or(sel, Selection::point)
-            }
             _ => sel,
+        }
+    }
+
+    /// 切换行注释之前，把词法分析推进到最后一处选区的第一行。
+    ///
+    /// JSX 标签之间的注释写法由词法状态决定，前一次修改之后的各行可能尚未重新分析。
+    pub(crate) fn prepare_jsx_comment(&mut self) {
+        if matches!(self.highlighter.language().id, "javascript" | "tsx") {
+            let last = self.all_selections().map(|sel| sel.from()).max();
+            let line = self.text.line_of(last.unwrap_or(0));
+            self.highlighter.prepare(&self.text, line);
         }
     }
 
@@ -567,6 +640,12 @@ impl Document {
             self.highlighter.comment_scope(text, sel, scan)
         } else {
             (Some(sel), language)
+        };
+        let code = match command {
+            Command::ToggleComment => (self.highlighter)
+                .jsx_comment_language(text.line_of(sel.from()))
+                .unwrap_or(code),
+            _ => code,
         };
         let options = EditOptions {
             tab_width,
@@ -716,9 +795,9 @@ fn insert(
         '(' => Some(')'),
         '[' => Some(']'),
         '{' => Some('}'),
-        // 单引号不是字符串定界符的语言（如 Rust），单引号多用于生命周期，不补全。
-        '\'' if !wrapping && !language.single_quote_string => None,
-        '`' if !wrapping && !language.backtick_string => None,
+        // Rust 生命周期、Markdown 英文撇号等易冲突的语言不自动补全单引号/反引号。
+        '\'' if !wrapping && !language.auto_pair_single_quote() => None,
+        '`' if !wrapping && !language.auto_pair_backtick() => None,
         // 紧跟在单词之后的引号多用作撇号（如 don't），不补全；紧跟在同种引号之后时通常是在
         // 输入连续引号（```、"""），同样不补全。
         '"' | '\'' | '`' => (wrapping || !follows_word_or_quote(prev, c)).then_some(c),
@@ -837,8 +916,10 @@ fn inside_empty_pair(
     match (open, close) {
         ('(', ')') | ('[', ']') | ('{', '}') => true,
         ('"', '"') => quotes_pair(text, open_at, open, language),
-        ('\'', '\'') => language.single_quote_string && quotes_pair(text, open_at, open, language),
-        ('`', '`') => language.backtick_string && quotes_pair(text, open_at, open, language),
+        ('\'', '\'') => {
+            language.auto_pair_single_quote() && quotes_pair(text, open_at, open, language)
+        }
+        ('`', '`') => language.auto_pair_backtick() && quotes_pair(text, open_at, open, language),
         pair => language.cjk_pairs && CJK_PAIRS.contains(&pair),
     }
 }

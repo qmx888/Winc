@@ -70,7 +70,13 @@ impl NodeKind {
             | Self::Muted(s)
             | Self::Link { text: s, .. }
             | Self::Progress { text: s, .. } => s.capacity(),
-            Self::Code { text, language } => text.capacity() + language.capacity(),
+            Self::Code {
+                text,
+                language,
+                action,
+            } => {
+                text.capacity() + language.capacity() + action.as_ref().map_or(0, CodeAction::bytes)
+            }
             Self::Rich(rich) => rich.text.capacity(),
             Self::Tabs { titles, .. } => {
                 strings(titles) + (titles.capacity() - titles.len()) * size_of::<String>()
@@ -81,6 +87,7 @@ impl NodeKind {
             Self::DocumentView(spec) => spec.tools.as_deref().map_or(0, |list| {
                 32 + size_of_val(list) + list.iter().map(|t| t.bytes()).sum::<usize>()
             }),
+            Self::Canvas(spec) => spec.label.as_ref().map_or(0, |label| 16 + label.len()),
             Self::Button { text, tooltip, .. } => {
                 text.capacity() + tooltip.as_ref().map_or(0, String::capacity)
             }
@@ -101,11 +108,27 @@ impl NodeKind {
                 caption(c)
                     + match widget {
                         Widget::Select {
-                            options, selected, ..
-                        } => strings(options) + selected.capacity() * size_of::<u16>(),
+                            options,
+                            groups,
+                            notes,
+                            selected,
+                            ..
+                        } => {
+                            let texts = [groups, notes].into_iter().flatten();
+                            let texts = texts.flat_map(|texts| texts.iter());
+                            strings(options)
+                                + selected.capacity() * size_of::<u16>()
+                                + texts
+                                    .map(|text| {
+                                        size_of::<Option<String>>()
+                                            + text.as_ref().map_or(0, String::capacity)
+                                    })
+                                    .sum::<usize>()
+                        }
                         _ => 0,
                     }
             }
+            Self::Tree(tree) => tree.bytes(),
             _ => 0,
         }
     }

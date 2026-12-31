@@ -14,7 +14,7 @@ use crate::run::RunConfig;
 
 use crate::plugin::{
     Button, ButtonIcon, ButtonLocation, CommandOutput, CommandSave, CommandStdin, Keybinding,
-    KeybindingTarget, Menu, MenuLocation, MenuPosition, Platform, Platforms, When,
+    KeybindingTarget, Menu, MenuLocation, MenuPosition, Platform, Platforms, Split, When,
 };
 
 /// 一个外部工具定义。
@@ -318,6 +318,8 @@ fn tool_json(tool: &ExternalTool) -> Json {
             match tool.stdin {
                 CommandStdin::None => "none",
                 CommandStdin::Selection => "selection",
+                CommandStdin::SelectionJson => "selectionJson",
+                CommandStdin::CodeBlockJson => "codeBlockJson",
                 CommandStdin::Document => "document",
             }
             .to_owned(),
@@ -382,13 +384,26 @@ fn output_json(output: &CommandOutput) -> Json {
         }
         CommandOutput::Insert => Json::String("insert".to_owned()),
         CommandOutput::ReplaceDocument => Json::String("replaceDocument".to_owned()),
-        CommandOutput::NewDocument { language: None } => Json::String("newDocument".to_owned()),
-        CommandOutput::NewDocument {
-            language: Some(language),
-        } => Json::object([(
-            "newDocument",
-            Json::object([("language", Json::String(language.clone()))]),
-        )]),
+        CommandOutput::NewDocument { language, split } => {
+            if language.is_none() && split.is_none() {
+                Json::String("newDocument".to_owned())
+            } else {
+                let fields: Vec<(&str, Json)> = language
+                    .iter()
+                    .map(|language| ("language", Json::String(language.clone())))
+                    .chain(split.iter().map(|split| {
+                        let side = match split {
+                            Split::Left => "left",
+                            Split::Right => "right",
+                            Split::Up => "up",
+                            Split::Down => "down",
+                        };
+                        ("split", Json::String(side.to_owned()))
+                    }))
+                    .collect();
+                Json::object([("newDocument", Json::object(fields))])
+            }
+        }
         CommandOutput::Clipboard => Json::String("clipboard".to_owned()),
         CommandOutput::OpenFolder => Json::String("openFolder".to_owned()),
         CommandOutput::Open { path } => {
@@ -495,6 +510,7 @@ fn button_json(button: &Button) -> Json {
                 ButtonLocation::StatusBar => "statusBar",
                 ButtonLocation::Sidebar => "sidebar",
                 ButtonLocation::Toolbar => "toolbar",
+                ButtonLocation::GitCommit => "gitCommit",
             }
             .to_owned(),
         ),
@@ -731,6 +747,7 @@ fn button_location(name: &str) -> Option<ButtonLocation> {
         "statusBar" => ButtonLocation::StatusBar,
         "sidebar" => ButtonLocation::Sidebar,
         "toolbar" => ButtonLocation::Toolbar,
+        "gitCommit" => ButtonLocation::GitCommit,
         _ => return None,
     })
 }
@@ -915,6 +932,8 @@ fn parse_stdin(value: Option<&Json>) -> Result<CommandStdin, String> {
     match value.as_str().ok_or("stdin 必须是字符串")? {
         "none" => Ok(CommandStdin::None),
         "selection" => Ok(CommandStdin::Selection),
+        "selectionJson" => Ok(CommandStdin::SelectionJson),
+        "codeBlockJson" => Ok(CommandStdin::CodeBlockJson),
         "document" => Ok(CommandStdin::Document),
         other => Err(format!("未知 stdin {other}")),
     }
@@ -933,7 +952,10 @@ fn parse_output(value: Option<&Json>) -> Result<CommandOutput, String> {
             "replaceSelectionAndKeep" => Ok(CommandOutput::ReplaceSelectionAndKeep),
             "insert" => Ok(CommandOutput::Insert),
             "replaceDocument" => Ok(CommandOutput::ReplaceDocument),
-            "newDocument" => Ok(CommandOutput::NewDocument { language: None }),
+            "newDocument" => Ok(CommandOutput::NewDocument {
+                language: None,
+                split: None,
+            }),
             "clipboard" => Ok(CommandOutput::Clipboard),
             "openFolder" => Ok(CommandOutput::OpenFolder),
             other => Err(format!("未知 output {other}")),
@@ -954,7 +976,15 @@ fn parse_output(value: Option<&Json>) -> Result<CommandOutput, String> {
             .get("language")
             .and_then(Json::as_str)
             .map(str::to_owned);
-        return Ok(CommandOutput::NewDocument { language });
+        let split = match new_document.get("split").and_then(Json::as_str) {
+            None => None,
+            Some("left") => Some(Split::Left),
+            Some("right") => Some(Split::Right),
+            Some("up") => Some(Split::Up),
+            Some("down") => Some(Split::Down),
+            Some(other) => return Err(format!("未知 output.newDocument.split {other}")),
+        };
+        return Ok(CommandOutput::NewDocument { language, split });
     }
     Err("output 对象只支持 open 与 newDocument".to_owned())
 }

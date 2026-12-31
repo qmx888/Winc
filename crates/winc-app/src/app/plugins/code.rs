@@ -4,14 +4,16 @@
 //! 过代码插件的窗口不创建线程，也不占用额外的内存。
 
 mod annotations;
+mod appearance;
 mod argv;
 mod asks;
 pub(super) mod assets;
 mod badges;
-mod base64;
+pub(super) mod base64;
 mod buffers;
 mod colors;
 mod commands;
+mod commit;
 pub(in crate::app) mod completion;
 mod decorations;
 mod diagnostics;
@@ -23,6 +25,7 @@ mod events;
 mod files;
 mod folders;
 pub(in crate::app) mod format;
+mod ghost;
 mod host;
 mod language;
 mod lifetime;
@@ -39,6 +42,7 @@ mod saving;
 pub(super) mod scope;
 mod secrets;
 mod selection;
+mod show_page;
 mod spec;
 mod status;
 mod symbols;
@@ -57,8 +61,10 @@ use winc_lsp::Peer;
 use super::pages::{PageEvent, PageNode, PageState, PageTree};
 use super::*;
 
-pub(crate) use annotations::{Note, NoteKey, ShownNotes};
+pub(crate) use annotations::{Note, NoteKey, NoteMenu, ShownNote, ShownNotes};
 pub(crate) use asks::{FilesAsk, PluginPick};
+pub(super) use editor::point;
+pub(crate) use marks::FileMark;
 pub(in crate::app::plugins) use page_size::SentSize;
 pub(crate) use process::{CodeStarted, launching_plugins, wait_plugin_launches};
 pub(crate) use saving::PageLimit;
@@ -67,6 +73,7 @@ pub(in crate::app::plugins) use spec::PageIcon;
 pub(in crate::app) use spec::{Blocked, CodeLaunch, CodePage, CodePlugin, CodeTarget, resolve};
 pub(super) use targets::opened_params;
 pub(in crate::app) use targets::{CodeProcessAction, CodeSource};
+pub(super) use terminals::PendingTerminal;
 
 /// 没有页面也没有新动静的进程在这段时间之后被请求退出（5 分钟）。
 const IDLE_EXIT: Duration = Duration::from_secs(300);
@@ -177,6 +184,8 @@ struct Process {
     deferred_bytes: usize,
     /// 发给进程的最近一份设置值。
     settings: Json,
+    /// 发给进程的最近一份配色与字体。
+    appearance: Json,
     /// 最近一次插件活动，不计入向所有进程广播的通知和延迟写入。
     activity: Instant,
     /// 最近显示通知的时刻。
@@ -275,6 +284,7 @@ impl Process {
             outgoing: VecDeque::new(),
             deferred_bytes: 0,
             settings: Json::Null,
+            appearance: Json::Null,
             activity: now,
             notices: Vec::new(),
             ignored: 0,
@@ -357,11 +367,24 @@ impl Process {
             .is_some_and(|at| at.elapsed() <= INTERACTION_WINDOW)
     }
 
+    /// 收到消息之前是否有仍在有效时间内的操作，不取用它。
+    fn has_interaction(&self, received: Instant) -> bool {
+        self.interaction
+            .is_some_and(|at| at <= received && at.elapsed() <= INTERACTION_WINDOW)
+    }
+
     /// 已入队的协议消息可能还在等待窗口处理唤醒事件。
     fn has_unread(&self) -> bool {
         self.peer
             .as_ref()
             .is_some_and(|peer| self.read < peer.received())
+    }
+
+    /// 只等首次检查时已入队的消息，后续输出不延长等待。
+    fn waiting_for_messages(&self, through: &mut Option<u64>) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|peer| self.read < *through.get_or_insert_with(|| peer.received()))
     }
 
     fn idle(&self) -> bool {
@@ -598,6 +621,8 @@ pub(crate) struct CodeProcesses {
     line_marks: HashMap<DocumentId, marks::LineMarks>,
     /// 插件为跟踪的文档给出的行尾文字与行号栏图标。
     notes: HashMap<DocumentId, annotations::Notes>,
+    /// 各插件的标注用到的自带图标。
+    note_icons: annotations::IconFiles,
     /// 已经用过的标注序号。
     note_serial: u64,
     /// 进程退出后使已合并的行标记失效。
@@ -638,6 +663,10 @@ impl CodeProcesses {
 }
 
 impl App {
+    fn code_process_mut(&mut self, plugin: &str) -> Option<&mut Process> {
+        self.plugins.as_mut()?.code.running.get_mut(plugin)
+    }
+
     /// 把插件 `plugin` 的页面 `page` 上发生的 `event` 交给插件进程，事件发生在页面最先打开的
     /// 标签中。
     #[cfg(test)]
@@ -754,21 +783,46 @@ impl App {
                 let params = with_tab(&[("page", page), ("id", &id)]);
                 self.code_send(plugin, "winc/click", params);
             }
+            PageEvent::ClickItem { id, item } => {
+                self.code_interacted(plugin);
+                let params = with_tab(&[("page", page), ("id", &id), ("item", &item)]);
+                self.code_send(plugin, "winc/click", params);
+            }
+            // 定位选中项时 Winc 也会展开上级，授权由用户操作的入口给出。
+            PageEvent::Expand { id, item, open } => {
+                let mut params = with_tab(&[("page", page), ("id", &id), ("item", &item)]);
+                if let Json::Object(fields) = &mut params {
+                    fields.insert("property".into(), Json::String("expanded".into()));
+                    fields.insert("value".into(), Json::Bool(open));
+                }
+                self.code_send(plugin, "winc/change", params);
+            }
             PageEvent::ClickUrl(url) => {
                 self.code_interacted(plugin);
                 let params = with_tab(&[("page", page), ("url", &url)]);
                 self.code_send(plugin, "winc/click", params);
             }
-            PageEvent::Drop { id, paths } => {
+            PageEvent::SelectionMenu { id, text, node } => {
+                self.code_interacted(plugin);
+                let mut pairs = vec![("page", page), ("id", &id), ("text", &text)];
+                pairs.extend(node.as_deref().map(|node| ("node", node)));
+                self.code_send(plugin, "winc/selectionMenu", with_tab(&pairs));
+            }
+            PageEvent::Drop { id, paths, folders } => {
                 self.code_interacted(plugin);
                 let paths = self.code_grant_files(plugin, &paths);
-                if paths.is_empty() {
+                if paths.is_empty() && folders.is_empty() {
                     return;
                 }
                 let mut params = with_tab(&[("page", page), ("id", &id)]);
                 if let Json::Object(fields) = &mut params {
                     let list = paths.into_iter().map(Json::String).collect();
                     fields.insert("paths".into(), Json::Array(list));
+                    if !folders.is_empty() {
+                        let folders = folders.iter().map(|f| f.to_string_lossy().into_owned());
+                        let list = folders.map(Json::String).collect();
+                        fields.insert("folders".into(), Json::Array(list));
+                    }
                 }
                 self.code_send(plugin, "winc/drop", params);
             }
@@ -914,10 +968,11 @@ impl App {
 
     /// 测试用：登记插件 `plugin` 的进程并记下当前的工作区，与 [`App::code_activate`] 相同。
     fn code_fake_entry(&mut self, plugin: &str) -> Option<&mut Process> {
+        let folders = self.extra_folders();
         let code = &mut self.plugins.as_mut()?.code;
         if !code.running.contains_key(plugin) {
             code.begin(
-                (self.editor.root(), Vec::new()),
+                (self.editor.root(), folders),
                 plugin,
                 Process::new(Instant::now()),
             );
@@ -948,6 +1003,7 @@ impl App {
                     settings: Json::Object(BTreeMap::new()),
                     secrets: Vec::new(),
                     documents: Vec::new(),
+                    patterns: Vec::new(),
                     completion: None,
                     formatting: None,
                     worktrees: false,

@@ -68,6 +68,18 @@ pub(crate) enum PluginInputMode {
     Ask(u64),
     /// 编辑一个外部工具草稿：确认后写回工具配置（对齐 IDEA 的 Create Tool 对话框）。
     ToolEdit(Box<crate::app::settings::tools::ToolDraft>),
+    /// 举报恶意或风险插件。
+    Report(Box<super::risks::ReportTarget>),
+}
+
+fn check_report_desc_length(field: &mut PluginInputField) -> bool {
+    if field.text.text().trim().chars().count() > super::risks::MAX_REPORT_DESC_CHARS {
+        field.valid = false;
+        field.error = Some(t!("settings-plugin-report-too-long").to_owned());
+        field.show_error = true;
+        return false;
+    }
+    true
 }
 
 /// 下次打开的插件输入对话框实例编号；同一对话框重建或停靠恢复时保持不变。
@@ -126,6 +138,7 @@ impl PluginInputDialog {
             PluginInputMode::Choose(_) => self.choose_label().into(),
             PluginInputMode::Ask(_) => t!("plugin-input-ok").into(),
             PluginInputMode::ToolEdit(_) => t!("settings-tools-save").into(),
+            PluginInputMode::Report(_) => t!("settings-plugin-report-submit").into(),
         }
     }
 
@@ -351,17 +364,7 @@ impl App {
         if inputs.is_empty() {
             return None;
         }
-        let saved = self.config.plugins_settings.get(&manifest.id);
-        let settings = manifest
-            .settings
-            .iter()
-            .map(|setting| {
-                (
-                    setting.key.clone(),
-                    plugin::setting_text(setting.value(saved)),
-                )
-            })
-            .collect();
+        let settings = self.plugin_setting_texts(manifest);
         Some((manifest.name.clone(), inputs, settings))
     }
 
@@ -529,11 +532,15 @@ impl App {
         let Some(dialog) = self.overlays.plugin_input.as_mut() else {
             return;
         };
+        let is_report = matches!(dialog.mode, PluginInputMode::Report(_));
         if let PluginInputPart::Field(index) = dialog.focus
             && let Some(field) = dialog.fields.get_mut(index)
         {
             field.show_error = true;
             validate_typed_field(field, dialog.base_dir.as_deref());
+            if is_report && index == 1 {
+                check_report_desc_length(field);
+            }
         }
         dialog.refresh_rows();
     }
@@ -584,6 +591,12 @@ impl App {
                     all_ok = false;
                 }
             }
+        }
+        if matches!(dialog.mode, PluginInputMode::Report(_))
+            && let Some(field) = dialog.fields.get_mut(1)
+            && !check_report_desc_length(field)
+        {
+            all_ok = false;
         }
         if !all_ok {
             self.request_redraw();
@@ -651,6 +664,19 @@ impl App {
                 let value = dialog.fields.first().map_or("", |field| field.text.text());
                 self.code_input_submitted(&plugin_id, token, value);
             }
+            PluginInputMode::Report(target) => {
+                let category = dialog
+                    .fields
+                    .first()
+                    .map(|field| field.choice.clone())
+                    .unwrap_or_else(|| "other".to_owned());
+                let description = dialog
+                    .fields
+                    .get(1)
+                    .map(|field| field.text.text().trim().to_owned())
+                    .unwrap_or_default();
+                self.submit_plugin_report(*target, category, description);
+            }
         }
         self.update_cursor_icon();
         self.request_redraw();
@@ -701,9 +727,10 @@ impl App {
                             .eq(dialog.fields.iter().map(|field| &field.spec))
                     })
             }
-            PluginInputMode::Dialog(_) | PluginInputMode::Choose(_) | PluginInputMode::Ask(_) => {
-                true
-            }
+            PluginInputMode::Dialog(_)
+            | PluginInputMode::Choose(_)
+            | PluginInputMode::Ask(_)
+            | PluginInputMode::Report(_) => true,
             PluginInputMode::ToolEdit(_) => true,
         }
     }

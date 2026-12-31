@@ -24,6 +24,9 @@ pub(super) const MAX_TIME: Duration = Duration::from_secs(2);
 /// 队列中等待回放的按键数上限（个）；次数使按键超过上限时命令不执行。
 const MAX_QUEUE: usize = 1_000_000;
 
+/// `:normal` 与宏相互执行时的嵌套层数上限。
+const MAX_DEPTH: usize = 16;
+
 /// 回放的预算：从最外层的一次按键开始计。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Budget {
@@ -64,17 +67,11 @@ fn key_text(key: Key, out: &mut String) {
 /// 返回 `text` 开头的尖括号记法所表示的按键与记法的长度：只识别在寄存器中写成记法的按键
 /// 与表示 `<` 的 `<lt>`。
 fn noted(text: &str) -> Option<(Key, usize)> {
-    let end = text.find('>')?;
-    if !text.starts_with('<') {
-        return None;
-    }
-    let [key] = notation::parse(&text[..=end])[..] else {
-        return None;
-    };
+    let (key, length) = notation::special(text)?;
     let mut written = String::new();
     key_text(key, &mut written);
     let special = written.len() > 1 && written.starts_with('<');
-    (special || key == Key::char('<')).then_some((key, end + 1))
+    (special || key == Key::char('<')).then_some((key, length))
 }
 
 /// 把寄存器中的文本 `text` 转换成按键：换行是回车，尖括号中的功能键名是该功能键。
@@ -107,14 +104,22 @@ fn keys_text(keys: &[(Key, bool)]) -> String {
         .collect();
     let mut text = String::new();
     for (index, piece) in pieces.iter().enumerate() {
-        let ahead: String = pieces[index..].concat();
-        if piece == "<" && noted(&ahead).is_some() {
+        if piece == "<" && noted(&pieces[index..].concat()).is_some() {
             text.push_str("<lt>");
         } else {
             text.push_str(piece);
         }
     }
     text
+}
+
+/// 按键在插入模式下产生的文字，包括换行和制表符。
+fn text_input(key: Key) -> Option<Input> {
+    match key.code() {
+        Code::Named(Named::Enter) if key.mods().is_empty() => Some(Input::Newline),
+        Code::Named(Named::Tab) if key.mods().is_empty() => Some(Input::Text("\t".into())),
+        _ => key.as_char().map(|c| Input::Text(c.to_string())),
+    }
 }
 
 /// 返回寄存器 `name` 的文本 `text` 所表示的按键，以及各按键是否经过用户的映射。文本是记录的宏时
@@ -166,7 +171,11 @@ impl Vim {
     /// `q{寄存器}`：开始记录。
     pub(super) fn start_recording(&mut self, name: Option<char>) {
         match name {
-            Some(name) if name.is_ascii_alphanumeric() || name == '"' => {
+            Some(name)
+                if name.is_ascii_alphanumeric()
+                    || name == '"'
+                    || (self.helix.on && name == '@') =>
+            {
                 self.recording = Some(Recording {
                     name,
                     keys: Vec::new(),
@@ -180,8 +189,10 @@ impl Vim {
     pub(super) fn stop_recording(&mut self, shared: &mut Shared, key: Key) -> bool {
         let idle = self.mode != Mode::Insert
             && self.parser.at_start()
-            && !self.parser.is_operator_pending();
-        if !idle || key != Key::char('q') {
+            && !self.parser.is_operator_pending()
+            && self.helix.is_idle();
+        let stop = if self.helix.on { 'Q' } else { 'q' };
+        if !idle || key != Key::char(stop) {
             return false;
         }
         let Some(mut recording) = self.recording.take() else {
@@ -222,7 +233,7 @@ impl Vim {
         }
         let times = count.map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let name = match name {
-            Some('@') => shared.last_macro,
+            Some('@') if !self.helix.on => shared.last_macro,
             name => name,
         };
         let Some(name) = name else {
@@ -267,7 +278,7 @@ impl Vim {
         self.limits = (steps, time);
     }
 
-    /// 消耗一步预算；步数或时间用尽时提示、丢弃全部待回放的按键并返回假。
+    /// 消耗一步预算。步数或时间用尽、嵌套过深时提示，丢弃全部待回放的按键并返回假。
     pub(super) fn spend(&mut self, host: &mut impl Host) -> bool {
         if self.aborted {
             return false;
@@ -280,7 +291,7 @@ impl Vim {
         budget.steps = budget.steps.saturating_sub(1);
         // 时间每隔若干步核对一次。
         let expired = budget.steps.is_multiple_of(64) && budget.started.elapsed() > time;
-        if budget.steps == 0 || expired {
+        if budget.steps == 0 || expired || self.play_depth > MAX_DEPTH {
             self.aborted = true;
             self.typeahead.clear();
             self.parser.reset();
@@ -333,9 +344,32 @@ impl Vim {
         for key in keys.iter().rev() {
             self.typeahead.push_front((*key, remap));
         }
+        self.play_depth += 1;
         self.drain(shared, host, base);
         // 回放结束时仍在等待后续按键的映射按已有的按键执行。
         self.map_timeout(shared, host);
+        self.play_depth -= 1;
+    }
+
+    /// 宿主打断插入时，只输入前缀中的文字。不能执行较短的映射，它可能改变宿主操作的目标。
+    pub fn commit_insert_prefix(&mut self, host: &mut impl Host) {
+        if self.mode != Mode::Insert || self.mapped.is_empty() {
+            return;
+        }
+        // 保存、切换焦点等操作不进入宏。把记录末尾的前缀换成实际输入的文字，回放时不再映射。
+        if let Some(recording) = &mut self.recording {
+            for key in self.mapped.iter().rev() {
+                recording.keys.pop_if(|(last, _)| last == key);
+            }
+        }
+        for i in 0..self.mapped.len() {
+            let key = self.mapped[i];
+            if let Some(input) = text_input(key) {
+                self.record(key, false);
+                self.play(host, &input);
+            }
+        }
+        self.mapped.clear();
     }
 
     /// 按键入的方式处理按键 `key`：等待输入时进入行内的输入，插入模式下没有定义的按键作为
@@ -360,14 +394,13 @@ impl Vim {
             return;
         }
         let input = match key.code() {
-            Code::Char(c) if key.as_char().is_some() => Input::Text(c.to_string()),
-            Code::Named(Named::Enter) => Input::Newline,
-            Code::Named(Named::Tab) => Input::Text("\t".into()),
-            Code::Named(Named::Backspace) => Input::Backspace { word: false },
-            Code::Named(Named::Delete) => Input::Delete { word: false },
-            _ => return,
+            Code::Named(Named::Backspace) => Some(Input::Backspace { word: false }),
+            Code::Named(Named::Delete) => Some(Input::Delete { word: false }),
+            _ => text_input(key),
         };
-        self.play(host, &input);
+        if let Some(input) = input {
+            self.play(host, &input);
+        }
     }
 
     /// 等待输入期间由状态机自行处理按键：字符加入输入的一行，回车提交，`Esc` 放弃。

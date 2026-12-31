@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::Ime;
+use winit::keyboard::ModifiersState;
 
 use super::*;
 
@@ -13,6 +14,7 @@ const EMPTY_PREEDIT_GRACE: Duration = Duration::from_millis(100);
 /// 空组字事件可能先于提交到达，保留接收位置直至提交或下一次组字。
 #[derive(Clone, PartialEq, Eq)]
 enum Recipient {
+    Popup,
     Editor(Option<winc_editor::DocumentId>),
     Diff(winc_editor::DocumentId, Option<std::path::PathBuf>),
     Combined(winc_editor::DocumentId, Option<u32>),
@@ -22,6 +24,30 @@ enum Recipient {
     Dialog(Option<winc_layout::DialogPart>),
     Setting(Option<winc_layout::Setting>),
     Other(Focus),
+}
+
+/// 按死键后按空格键入的是死键本身的字符（如 `'`、`~`）时，返回以该字符为逻辑键的按键事件，
+/// 其他情况返回 `None`。
+///
+/// 这时 `event` 的逻辑键仍为空格，键入的字符只在其 `text` 中。按住 `Ctrl`、`Alt` 或 `Super` 时
+/// 不替换，快捷键仍按空格识别。
+pub(super) fn composed_with_space(event: &KeyEvent, modifiers: ModifiersState) -> Option<KeyEvent> {
+    if event.logical_key != Key::Named(NamedKey::Space)
+        || !(modifiers - ModifiersState::SHIFT).is_empty()
+    {
+        return None;
+    }
+    let text = event.text.as_ref()?;
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if c.is_whitespace() || c.is_control() {
+        return None;
+    }
+    let mut composed = event.clone();
+    composed.logical_key = Key::Character(text.clone());
+    Some(composed)
 }
 
 impl App {
@@ -38,6 +64,9 @@ impl App {
     }
 
     fn ime_recipient(&self) -> Recipient {
+        if self.popup().is_some() {
+            return Recipient::Popup;
+        }
         match self.focus {
             Focus::Editor if self.combined_active() => {
                 let Some(tab) = self.combined_tab() else {
@@ -110,6 +139,15 @@ impl App {
         }
     }
 
+    /// 是否由不接收文字的浮层接管按键：提示框、图标选择弹窗、标签页切换列表，或键盘焦点不在
+    /// 输入框上的表单对话框。这时输入法的文字不交给它下面的编辑区和输入框。
+    fn ime_blocked(&self) -> bool {
+        self.overlays.alert.is_some()
+            || self.overlays.project_icon_dialog.is_some()
+            || self.tab_switch.list.is_some()
+            || (self.focus == Focus::Dialog && !self.dialog_text_focused())
+    }
+
     /// 处理输入法事件 `ime`。
     ///
     /// 组字文字和光标暂存用于显示，提交时核对接收位置。
@@ -122,8 +160,7 @@ impl App {
         if matches!(ime, Ime::Disabled) {
             self.ime.reset_session();
         }
-        // 窗口内的提示框或图标选择弹窗拦截按键时，输入法的文字同样不交给它下面的编辑区和输入框。
-        if self.overlays.alert.is_some() || self.overlays.project_icon_dialog.is_some() {
+        if self.ime_blocked() {
             return;
         }
         if self.focus == Focus::Editor
@@ -182,6 +219,8 @@ impl App {
             self.dismiss_lsp_hover();
         }
         match ime {
+            // 菜单只接收提交的文字，用于筛选。
+            Ime::Preedit(..) if self.popup().is_some() => self.ime.clear_preedit(),
             // 组字文字只属于焦点所在的一处，另一处的清空。
             Ime::Preedit(text, cursor) => {
                 self.ime.preedit_cursor = cursor.map(|(_, end)| end);
@@ -220,11 +259,7 @@ impl App {
     /// 原生字符检视器输入不属于任何组字，不能消费迟到提交的接收者。
     #[cfg(target_os = "macos")]
     pub(in crate::app) fn insert_native_text(&mut self, text: String) {
-        if self.overlays.alert.is_some()
-            || self.overlays.project_icon_dialog.is_some()
-            || (self.focus == Focus::Editor && self.preview_has_focus())
-            || !self.takes_text()
-        {
+        if !self.takes_text() || (self.focus == Focus::Editor && self.preview_has_focus()) {
             return;
         }
         if self.plugins.is_some() {
@@ -237,12 +272,16 @@ impl App {
     }
 
     fn commit_text(&mut self, text: String) {
+        if self.popup().is_some() {
+            self.popup_logical_key(&Key::Character(text.into()));
+            return;
+        }
         self.scroll.keyed = true;
-        if !self.settings.open && !self.overlays.has_dialog() && self.table_filter_commit(&text) {
+        if self.table_filter_takes_input() && self.table_filter_commit(&text) {
             return;
         }
         let focus = self.focus;
-        if focus == Focus::Editor {
+        if matches!(focus, Focus::Editor | Focus::PageField) {
             self.vim_record(text.chars().map(winc_vim::Key::char));
         }
         match focus {
@@ -254,7 +293,8 @@ impl App {
         }
     }
 
-    fn ime_awaiting_commit(&self) -> bool {
+    /// 正文或输入框仍在组字，或正在等待紧随空组字事件的提交。
+    pub(in crate::app) fn ime_awaiting_commit(&self) -> bool {
         !self.ime.preedit.is_empty()
             || !self.ime.field_preedit.is_empty()
             || self
@@ -317,11 +357,10 @@ impl App {
     /// Vim 模式下只有插入模式可以输入文字：其余模式停用输入法，按键以字符送达。查找对话框处于
     /// 普通模式时同样如此。
     pub(in crate::app) fn takes_text(&self) -> bool {
-        // 提示框或图标选择弹窗接管按键，底下的输入位置保留到关闭后再恢复。
-        if self.overlays.alert.is_some() || self.overlays.project_icon_dialog.is_some() {
+        if self.ime_blocked() {
             return false;
         }
-        if !self.settings.open && !self.overlays.has_dialog() && self.table_filter_open() {
+        if self.table_filter_takes_input() && self.table_filter_open() {
             return true;
         }
         match self.focus {
@@ -340,7 +379,7 @@ impl App {
                 false
             }
             Focus::Terminal => self.terminal.tab().is_some_and(|t| t.ended.is_none()),
-            Focus::Editor
+            Focus::Editor | Focus::PageField
                 if self
                     .vim_mode()
                     .is_some_and(|mode| mode != winc_vim::Mode::Insert) =>
@@ -367,6 +406,7 @@ impl App {
             && !self.window.hidden
             && self.focus == Focus::Editor
             && !self.settings.open
+            && self.popup().is_none()
             && !self.overlays.has_dialog()
             && self.input.pending_chord.is_none()
             && self.takes_text()
@@ -409,7 +449,7 @@ impl App {
             let area = allowed.then_some(self.ime.cursor).flatten().map(|area| {
                 cpui_render::Rect::new(area.x * zoom, area.y * zoom, area.w * zoom, area.h * zoom)
             });
-            crate::x11::xim::sync(window, allowed, area, switched)
+            crate::x11::xim::sync(window, self.link.proxy.as_ref(), allowed, area, switched)
         } else {
             false
         };
@@ -454,16 +494,30 @@ impl App {
         if !allowed {
             return;
         }
+        // Windows 上各窗口共用界面线程的输入法上下文：后台窗口设置位置会移动前台窗口的候选窗。
+        if cfg!(windows) && !self.window.focused {
+            return;
+        }
         if let (Some(area), Some(window)) = (self.ime.cursor, &self.window.handle)
             && self.ime.last_area != Some(area)
         {
             self.ime.last_area = Some(area);
             let zoom = f64::from(self.zoom());
             let position = LogicalPosition::new(f64::from(area.x) * zoom, f64::from(area.y) * zoom);
-            window.set_ime_cursor_area(
-                position,
-                LogicalSize::new(f64::from(area.w) * zoom, f64::from(area.h) * zoom),
-            );
+            let size = LogicalSize::new(f64::from(area.w) * zoom, f64::from(area.h) * zoom);
+            #[cfg(target_os = "macos")]
+            if let Some(context) = &self.ime.context
+                && context.defer_initial_area(
+                    position,
+                    size,
+                    self.focus == Focus::Editor
+                        && self.ime.preedit.is_empty()
+                        && self.ime.field_preedit.is_empty(),
+                )
+            {
+                return;
+            }
+            window.set_ime_cursor_area(position, size);
             #[cfg(windows)]
             crate::windows::set_ime_composition_position(window, position);
         }
@@ -501,6 +555,57 @@ impl App {
     }
 }
 
+/// 组字期间终端光标在新位置停留满 100 ms 才跟随，避开程序重绘时的短暂移动。
+const CELL_SETTLE: Duration = Duration::from_millis(100);
+
+/// 终端中组字文字所在的格，不随光标的短暂移动改变。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldCell {
+    /// 组字文字起点的行和列。
+    pub at: (u16, u16),
+    /// 待跟随的格和允许跟随的时刻。
+    pending: Option<((u16, u16), Instant)>,
+}
+
+impl App {
+    /// 更新终端中组字文字所在的格，返回下一次需要检查的时刻。
+    ///
+    /// 全屏程序也会在当前行右侧重绘。组字提交时清除锚点，下一次组字从当前光标开始。
+    pub(in crate::app) fn hold_terminal_preedit(&mut self, now: Instant) -> Option<Instant> {
+        let cursor = (!self.preedit_at(Focus::Terminal).is_empty())
+            .then(|| self.terminal.tab().map(|tab| tab.cursor))
+            .flatten();
+        let Some(cursor) = cursor else {
+            self.ime.terminal_cell = None;
+            return None;
+        };
+        let cell = (cursor.row, cursor.col);
+        let held = self.ime.terminal_cell.get_or_insert(HeldCell {
+            at: cell,
+            pending: None,
+        });
+        if held.at == cell {
+            held.pending = None;
+            return None;
+        }
+        let due = match held.pending {
+            Some((to, due)) if to == cell => due,
+            _ => {
+                let due = now + CELL_SETTLE;
+                held.pending = Some((cell, due));
+                due
+            }
+        };
+        if now < due {
+            return Some(due);
+        }
+        held.at = cell;
+        held.pending = None;
+        self.request_redraw();
+        None
+    }
+}
+
 /// 输入法的状态：正在组字的文字，以及候选框的定位。
 #[derive(Default)]
 pub struct ImeState {
@@ -519,6 +624,8 @@ pub struct ImeState {
     /// 输入法在组字文字中的光标（字节偏移）。报告的是一段范围时取其终点，要求隐藏光标时
     /// 为 `None`。
     pub(crate) preedit_cursor: Option<usize>,
+    /// 终端中组字文字所在的格。
+    pub(crate) terminal_cell: Option<HeldCell>,
     /// 输入法候选框应出现的位置。
     pub(crate) cursor: Option<cpui_render::Rect>,
     /// 上一次告知窗口的候选区域。
@@ -532,6 +639,7 @@ impl ImeState {
         self.preedit.clear();
         self.field_preedit.clear();
         self.preedit_cursor = None;
+        self.terminal_cell = None;
     }
 
     fn reset_session(&mut self) {
@@ -543,6 +651,27 @@ impl ImeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_composition_leaves_the_document_selection_intact() {
+        use crate::app::input::context_menu::MenuTarget;
+
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.new_file_with_text("keep".into(), None);
+        app.run(Command::SelectAll);
+        let id = app.editor.active().unwrap().id;
+        app.open_context_menu(MenuTarget::Language(id), (0.0, 0.0));
+        app.on_ime(Ime::Preedit("zh".into(), None));
+        assert!(app.preedit_at(Focus::Editor).is_empty());
+        app.on_ime(Ime::Commit("中".into()));
+        assert_eq!(app.popup().unwrap().query, "中");
+        let doc = app.editor.active().unwrap();
+        assert_eq!(doc.text().rope().unwrap().to_string(), "keep");
+        assert!(!doc.selection.is_empty());
+    }
 
     #[test]
     fn clear_empty_wait_resets_same_recipient_and_lets_cross_recipient_expire() {

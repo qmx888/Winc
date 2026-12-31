@@ -96,6 +96,8 @@ pub(crate) struct Laid {
     pub(crate) near: Option<Near>,
     /// 各顶层块作为标题时下面可以收起的一节（见 `Markdown::sections`）。
     pub(crate) sections: Vec<Option<winc_preview::markdown::Section>>,
+    /// 分节信息适用的解析序号，局部编辑未改变标题和块数时随解析结果更新。
+    pub(crate) sections_source: usize,
 }
 
 /// 分帧排版的依据：排版条件变化而文字未变时，视口内的块立即重排，其余的块在超过时限后沿用
@@ -468,18 +470,15 @@ pub(crate) fn lay_out(
     parsed: &winc_preview::markdown::Markdown,
     key: Key,
     source: usize,
+    sections: Vec<Option<winc_preview::markdown::Section>>,
     live: Option<&crate::app::preview::markdown::LiveLeaf>,
     reuse: Vec<BlockEntry>,
     later: Option<Later<'_>>,
     near: Option<Near>,
 ) -> Laid {
-    let reuse: HashMap<u64, Arc<LaidBlock>> = reuse
-        .into_iter()
-        .map(|entry| (entry.hash, entry.block))
-        .collect();
+    let mut by_hash: Option<HashMap<u64, &Arc<LaidBlock>>> = None;
     // 光标所在顶层块现在的原文，和叶子块在其中的范围。
     let raw = live_raw(app, parsed, live);
-    let sections = parsed.sections();
     let folded = (app.editor.active()).and_then(|d| app.preview.markdown.folds.get(&d.id));
     let hidden = hidden_blocks(&sections, folded, live.map(|l| l.block));
     let near = near.filter(|_| parsed.blocks.len() > SHED_BLOCKS);
@@ -535,11 +534,20 @@ pub(crate) fn lay_out(
                 Some(raw) => winc_typeset::memo_key(|h| std::hash::Hash::hash(&(hash, raw), h)),
                 None => hash,
             };
+            // 先核对同一位置的块，其他块移位时才按哈希查找。原文块的哈希已包含块序号。
+            let reused = match reuse.get(i) {
+                Some(entry) if entry.hash == hash => Some(&entry.block),
+                _ if raw.is_some() && later.is_none() => None,
+                _ => by_hash
+                    .get_or_insert_with(|| reuse.iter().map(|e| (e.hash, &e.block)).collect())
+                    .get(&hash)
+                    .copied(),
+            };
             let kept = later.as_ref().and_then(|later| {
                 let entry = later.old.get(i)?;
                 let keep = entry.hash == hash
                     && !later.window.contains(&i)
-                    && !reuse.contains_key(&hash)
+                    && reused.is_none()
                     && std::time::Instant::now() >= later.deadline;
                 keep.then(|| Arc::clone(&entry.block))
             });
@@ -556,7 +564,7 @@ pub(crate) fn lay_out(
                     .is_none_or(|near| near.holds(i, top, laid.height));
                 !(needed && laid.is_shed())
             };
-            let reused = reuse.get(&hash).filter(|laid| wanted(laid)).cloned();
+            let reused = reused.filter(|laid| wanted(laid)).cloned();
             let kept = kept.filter(|laid| wanted(laid));
             let laid = reused.or(kept).unwrap_or_else(|| {
                 // 很长的文档每排完 [`SHED_BLOCKS`] 块清空一次排版缓存，排版期间缓存不随文档增长。
@@ -618,6 +626,7 @@ pub(crate) fn lay_out(
         stale,
         near,
         sections,
+        sections_source: source,
     }
 }
 
@@ -988,7 +997,11 @@ impl Laid {
 
     /// 返回离 [`Laid::caret_point`] 坐标中的点 `(x, y)` 最近的字在原文中的位置（字节偏移）。
     pub(crate) fn source_near(&self, x: f32, y: f32) -> Option<usize> {
-        let hit = hit_in(self, x, y - self.pad)?;
+        self.hit_source(&hit_in(self, x, y - self.pad, false)?)
+    }
+
+    /// 将命中位置换成原文中的字节偏移；生成的文字没有对应字节时取所在块的开头。
+    pub(super) fn hit_source(&self, hit: &Hit) -> Option<usize> {
         Some(self.ranges.get(hit.block)?.start + hit.source.unwrap_or(0))
     }
 
@@ -1044,7 +1057,7 @@ pub(crate) fn interpolate(points: &[(f32, f32)], at: f32, inverse: bool) -> f32 
 /// 预览上窗口坐标 `(x, y)`（逻辑像素）处是整份文字里的第几个字符（落在两个字中间时取
 /// 近的那边）；不在字上时取同一行最近的字，不在任何一行上时取上下最近的一行。
 pub(crate) fn offset_at(app: &App, x: f32, y: f32) -> Option<usize> {
-    hit(app, x, y).map(|hit| hit.offset)
+    hit(app, x, y, false).map(|hit| hit.offset)
 }
 
 /// 窗口坐标 `(x, y)` 是否落在预览的内容一栏内（左右各放宽 [`CONTENT_SLACK`]），或落在超出
@@ -1069,10 +1082,8 @@ pub(crate) const CONTENT_SLACK: f32 = 12.0;
 ///
 /// 由原文生成、没有对应原文的文字（提示块的标题）取所在顶层块的开头。
 pub(crate) fn source_at(app: &App, x: f32, y: f32) -> Option<usize> {
-    let hit = hit(app, x, y)?;
     let laid = app.preview.markdown.layout.as_ref()?;
-    let start = laid.ranges.get(hit.block)?.start;
-    Some(start + hit.source.unwrap_or(0))
+    laid.hit_source(&hit(app, x, y, false)?)
 }
 
 /// 把窗口坐标 `(x, y)` 处可横向滚动的表格横向滚动 `dx`（逻辑像素，向右滚动为负），返回是否
@@ -1094,10 +1105,10 @@ pub(crate) fn scroll_table(app: &mut App, x: f32, y: f32, dx: f32) -> bool {
 }
 
 /// 鼠标落在的字：在整份文字里的位置、所在的顶层块、在原文中的位置（相对顶层块）。
-pub(crate) struct Hit {
-    pub(crate) offset: usize,
-    pub(crate) block: usize,
-    pub(crate) source: Option<usize>,
+pub(super) struct Hit {
+    pub(super) offset: usize,
+    block: usize,
+    source: Option<usize>,
 }
 
 /// 返回鼠标位置（在块 `blocks` 中，内容坐标）下的表格单元格：所在的块及单元格范围（块内坐标）。
@@ -1141,15 +1152,17 @@ pub(crate) fn table_cell(
     None
 }
 
-pub(crate) fn hit(app: &App, x: f32, y: f32) -> Option<Hit> {
+/// 命中窗口坐标 `(x, y)`。只读预览的右键菜单按点中的字符判断选区，其余操作取最近的字缝。
+pub(super) fn hit(app: &App, x: f32, y: f32, character: bool) -> Option<Hit> {
     let laid = app.preview.markdown.layout.as_ref()?;
     let origin = app.preview.markdown.area.y + laid.pad - app.preview.markdown.scroll();
-    hit_in(laid, x - laid.left, y - origin)
+    hit_in(laid, x - laid.left, y - origin, character)
 }
 
 /// 返回预览内容中 `(x, y)` 处最近的字（`x` 相对 [`Laid::left`]，`y` 相对内容顶部的留白之下）。
-fn hit_in(laid: &Laid, x: f32, y: f32) -> Option<Hit> {
+fn hit_in(laid: &Laid, x: f32, y: f32, character: bool) -> Option<Hit> {
     let mut best: Option<((f32, f32), Hit)> = None;
+    let threshold = if character { 1.0 } else { 0.5 };
     // 只看鼠标所在的块和上下各一块。
     let i = laid.tops.partition_point(|&t| t <= y).saturating_sub(1);
     let blocks = i.saturating_sub(1)..(i + 2).min(laid.blocks.len());
@@ -1169,11 +1182,10 @@ fn hit_in(laid: &Laid, x: f32, y: f32) -> Option<Hit> {
         if slot.as_ref().is_some_and(|(d, _)| *d <= (dy, dx)) {
             continue;
         }
-        // 找离 `x` 最近的字缝。
         let mut pen = ix;
         let mut at = span.advances.len();
-        for (k, w) in span.advances.iter().enumerate() {
-            if x < pen + w / 2.0 {
+        for (k, &w) in span.advances.iter().enumerate() {
+            if x < pen + w * threshold {
                 at = k;
                 break;
             }

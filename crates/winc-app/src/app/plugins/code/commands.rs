@@ -168,6 +168,7 @@ const ALLOWED: &[Action] = &[
     Action::ToggleSidebar,
     Action::FocusSidebar,
     Action::ShowFiles,
+    Action::ShowOpenEditors,
     Action::ShowOutline,
     Action::ToggleProblems,
     Action::TogglePreview,
@@ -247,7 +248,7 @@ fn when_name(when: When) -> Json {
 impl App {
     /// 现在能否执行插件的命令和按键：焦点在编辑区或插件页面，没有模态浮层，不在就地重命名的
     /// 名称输入中，当前文档不在 `.git` 目录内。
-    fn code_command_surface_ready(&self) -> bool {
+    pub(super) fn code_command_surface_ready(&self) -> bool {
         let active = self.editor.active().map(|doc| doc.id);
         editor_or_page(self.focus)
             && !self.overlays.has_dialog()
@@ -284,8 +285,8 @@ impl App {
     }
 
     /// 把按键 `keys` 交给作用于当前文本编辑区的 Vim 层。仅在焦点位于编辑区或插件页面且无
-    /// 模态浮层时执行，用户正在逐处确认替换时不执行。用户和插件未完成的按键都被丢弃，两者不会
-    /// 拼成一条命令。
+    /// 模态浮层时执行，用户正在逐处确认替换时不执行。先写入用户等待中的文字，丢弃未完成的
+    /// 命令，避免用户和插件的按键拼成一条命令。
     fn code_send_keys(&mut self, keys: &str) -> Result<Json, (i32, String)> {
         let refused = || (NO_VIM, t!("plugin-log-code-no-vim").to_owned());
         if self.vim.is_none() || !self.editor.active().is_some_and(text_document) {
@@ -300,6 +301,7 @@ impl App {
             self.set_focus(focus);
             return Err(refused());
         }
+        self.vim_commit_insert_prefix();
         self.code_sending(true);
         self.vim_set_sandboxed(true);
         self.vim_drop_pending();
@@ -328,7 +330,7 @@ impl App {
     }
 
     /// 插件输入的按键是否不能让 Vim 层执行 `command`：禁止文件保存/打开/重载/新建、跨文件
-    /// 跳转、面板焦点切换、列表弹窗、关闭窗口，以及不在 [`ALLOWED`] 白名单内的命令。
+    /// 跳转和重命名、面板焦点切换、列表弹窗、关闭窗口，以及不在 [`ALLOWED`] 白名单内的命令。
     pub(in crate::app) fn code_refuses_vim(&self, command: &AppCommand) -> bool {
         if !self.plugins.as_ref().is_some_and(|p| p.code.sending) {
             return false;
@@ -348,6 +350,7 @@ impl App {
             | AppCommand::BufferName(_)
             | AppCommand::Alternate
             | AppCommand::Definition
+            | AppCommand::Rename
             | AppCommand::GlobalMark { .. }
             | AppCommand::Focus(_)
             | AppCommand::List(_)

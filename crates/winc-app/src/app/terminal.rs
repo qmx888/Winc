@@ -16,16 +16,19 @@ pub(crate) mod groups;
 mod helper;
 pub(in crate::app) use helper::reported_path;
 pub(crate) mod images;
+mod keep;
 mod keys;
 pub(crate) mod link;
 mod list_edge;
 pub(crate) mod local_paste;
 mod locate;
+mod managed;
 pub(crate) mod output;
 mod paste;
 mod pointer;
 mod problems;
 pub(crate) mod python;
+mod recent_dirs;
 mod remote_open;
 pub(crate) mod run;
 mod session;
@@ -67,8 +70,9 @@ pub(crate) use find::{FIND_OPTIONS_MIN, FindPart, TermFind};
 pub(crate) use helper::TERMINAL_ENV;
 pub(crate) use link::TermLink;
 pub(crate) use pointer::BlockHit;
+pub(crate) use recent_dirs::TerminalDirs;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-pub(crate) use tab::Point;
+pub(crate) use tab::SelectionRange;
 pub(crate) use tab::{SETTLE, TabEnd, TabMark, TermSplit, TermTab, ViewRow};
 
 /// 面板在下面时的默认高度（逻辑像素，含标签栏）。
@@ -141,14 +145,16 @@ pub(crate) enum HeaderHit {
     Pane(usize, usize),
     /// 竖向列表里拆分的标签下一个终端的关闭按钮，参数同 `Pane`。
     ClosePane(usize, usize),
+    /// 竖向模式下存在辅助标签时，顶栏中切回终端的一级标签。
+    TerminalTab,
+    /// 右侧窄栏竖向模式下，顶栏左侧展开会话列表的下拉胶囊。
+    TerminalPicker,
     /// 新建标签的「+」。
     New,
     /// 「重新启动」：shell 退出了、或者辅助进程退出了时。
     Restart,
     /// 收起标签栏所在的停靠面板。
     Hide,
-    /// 「+」右边选 shell 的按钮。
-    ShellMenu,
     /// 辅助标签：大纲或结果标签（见 [`crate::app::AuxTab`]）。
     AuxTab(crate::app::AuxTab),
     /// 辅助标签的关闭按钮：大纲放回文件树下方，结果标签关掉。
@@ -157,12 +163,10 @@ pub(crate) enum HeaderHit {
     SearchDialog,
     /// 显示大纲标签时的「全部展开」「全部折叠」。
     OutlineFold,
-    /// 把面板挪到编辑区右边，或者挪回下面；显示辅助标签时把辅助标签整体移到另一个面板。
-    Position,
+    /// 面板和当前终端的「⋯」更多菜单（停靠位置、标签布局、移至编辑器等）。
+    More,
     /// 最大化面板，或者还原（⌘⇧↩）。
     Maximize,
-    /// 把当前终端移到编辑器标签。
-    Editor,
     /// 把编辑器终端移回面板。
     Panel,
     /// 拆分当前的终端（见 `App::split_terminal`）。
@@ -253,6 +257,9 @@ pub(crate) struct TerminalPanel {
     /// `want` 里各标签上次保存最近输出的文件名（恢复现场时），和 `want` 一一对应：建标签时先
     /// 写回其中的输出，沿用文件名；空的或数量不足的部分新起一个。
     want_outputs: Vec<String>,
+    /// `want` 里各标签上次保持运行时的地址的文件名（见 [`keep`]），和 `want` 一一对应：先接回仍在
+    /// 运行的终端，空的或数量不足的部分直接新建。
+    want_kept: Vec<String>,
     /// 本机可选的 shell（[`shells`]），检测完成前为空。
     pub shells: Vec<shells::ShellChoice>,
     /// 是否已经开始检测本机的 shell。
@@ -268,6 +275,8 @@ pub(crate) struct TerminalPanel {
     /// 延后写入终端的输入：Python 交互式解释器会将与括号粘贴紧邻到达的回车并入粘贴内容，发送
     /// 代码后的回车需延后单独写入。
     held_input: Option<HeldInput>,
+    /// 系统按文件逐条发送的远端终端拖放，在本轮事件结束时合并上传。
+    pending_drop: Option<(upload::UploadTarget, Vec<PathBuf>)>,
     /// 辅助进程意外退出了：标签和最后一屏还留着，等用户重新启动。
     pub crashed: bool,
     /// 正在询问是否加载的 Python 环境目录；回答之前等着建的标签不建。
@@ -305,6 +314,8 @@ pub(crate) struct TerminalPanel {
     pub pending_notice: Option<String>,
     /// 标签栏的动画和拖动。
     pub strip: strip::Strip,
+    /// 各会话环境（本机、远端目标、本机 WSL）最近访问过的目录。
+    pub(super) recent_dirs: std::collections::HashMap<recent_dirs::DirScope, Vec<String>>,
 }
 
 impl TerminalPanel {
@@ -384,6 +395,7 @@ impl TerminalPanel {
             | FromHelper::Process { .. }
             | FromHelper::Exited { .. }
             | FromHelper::Disconnected { .. }
+            | FromHelper::Kept { .. }
             | FromHelper::Remote { .. } => false,
         }
     }
@@ -409,12 +421,22 @@ impl TerminalPanel {
         })
     }
 
+    /// 在正在用的一栏的标签 `tabs` 和其余各栏 `groups` 中查找编号为 `id` 的终端（含拆分出的）。
+    fn find_in_groups<'a>(
+        tabs: &'a mut [TermTab],
+        groups: &'a mut [groups::TermGroup],
+        id: u16,
+    ) -> Option<&'a mut TermTab> {
+        let others = groups.iter_mut().map(|group| group.tabs.as_mut_slice());
+        (std::iter::once(tabs).chain(others)).find_map(|tabs| Self::find_tab(tabs, id))
+    }
+
     /// 向编号为 `id` 且仍在运行的终端写出 `bytes`，并按需补发帧额度；已写出时返回 `true`。
     pub(super) fn write_input(&mut self, id: u16, bytes: &[u8]) -> bool {
         let Some(client) = &self.client else {
             return false;
         };
-        let Some(tab) = Self::find_tab(&mut self.tabs, id) else {
+        let Some(tab) = Self::find_in_groups(&mut self.tabs, &mut self.groups, id) else {
             return false;
         };
         if tab.ended.is_some() || bytes.is_empty() {
@@ -568,9 +590,9 @@ fn theme_colors(p: &Palette) -> Theme {
         *slot = rgb(color);
     }
     Theme {
-        fg: rgb(p.syntax_text),
-        bg: rgb(p.editor_bg),
-        cursor: rgb(p.caret),
+        fg: rgb(p.terminal_fg),
+        bg: rgb(p.terminal_bg),
+        cursor: rgb(p.terminal_cursor),
         palette,
     }
 }
@@ -579,6 +601,11 @@ impl App {
     /// 终端模块开着没有。
     pub(crate) fn terminal_enabled(&self) -> bool {
         self.config.terminal_enabled.unwrap_or(false)
+    }
+
+    /// 新终端的回滚缓冲行数。已创建的终端保留启动时的容量。
+    pub(in crate::app) fn terminal_scrollback(&self) -> u32 {
+        self.config.terminal_scrollback.unwrap_or(SCROLLBACK)
     }
 
     /// 对比度保护的最低对比度（`terminal.minimumContrast`，0 表示关）。
@@ -653,18 +680,19 @@ impl App {
     pub(super) fn close_all_terminal_tabs(&mut self) {
         let t = &mut self.terminal;
         let documents: Vec<_> = t.groups.iter().filter_map(|group| group.editor).collect();
-        let all: Vec<(u16, bool)> = (t.all_tabs().flat_map(TermTab::panes))
-            .map(|tab| (tab.id, tab.output.is_some()))
+        let all: Vec<(u16, bool, bool)> = (t.all_tabs().flat_map(TermTab::panes))
+            .map(|tab| (tab.id, tab.output.is_some(), tab.kept().is_some()))
             .collect();
         if let Some(client) = &t.client {
-            for &(tab, saved) in &all {
+            // 保持运行的终端由辅助进程在断开后保存并继续持有。
+            for &(tab, saved, _) in all.iter().filter(|(.., kept)| !kept) {
                 if saved {
                     client.send(&ToHelper::Record { tab, save: true });
                 }
                 client.send(&ToHelper::Close { tab });
             }
         }
-        let ids: Vec<u16> = all.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<u16> = all.into_iter().map(|(id, ..)| id).collect();
         t.tabs.clear();
         t.groups.clear();
         t.group_at = 0;
@@ -676,6 +704,7 @@ impl App {
         t.want_names.clear();
         t.want_shells.clear();
         t.want_outputs.clear();
+        t.want_kept.clear();
         t.want_into.clear();
         t.want_editor.clear();
         t.want_active = None;
@@ -731,10 +760,12 @@ impl App {
         t.client.is_some() && t.tabs.get(t.active).is_some()
     }
 
-    /// 终端中是否有程序在运行、关闭前需要确认；设置中关闭了确认（`terminal.confirmClose`）时为假。
+    /// 终端中是否有程序会随窗口结束、关闭前需要确认。设置中关闭了确认（`terminal.confirmClose`）时
+    /// 为假。
     pub(crate) fn terminal_busy(&self) -> bool {
         self.config.terminal_confirm_close != Some(false)
-            && (self.terminal.all_tabs().flat_map(TermTab::panes)).any(|t| t.busy().is_some())
+            && (self.terminal.all_tabs().flat_map(TermTab::panes))
+                .any(|t| t.kept().is_none() && t.busy().is_some())
     }
 
     /// 退出、关闭窗口、换目录或关闭目录（`request`）前，终端中仍有程序在运行时先确认
@@ -756,7 +787,7 @@ impl App {
                     .group_of(tab.id)
                     .and_then(|at| self.terminal.editor_at(at))
                     .is_some_and(|id| ids.contains(&id)),
-                _ => true,
+                _ => tab.kept().is_none(),
             })
             .filter_map(|t| t.busy())
             .collect();
@@ -775,10 +806,10 @@ impl App {
             (CloseRequest::Switch(_), None) => {
                 t!("terminal-switch-folder-confirm-many", count = count)
             }
-            (CloseRequest::CloseFolder, Some(name)) => {
+            (CloseRequest::CloseFolder(_), Some(name)) => {
                 t!("terminal-close-folder-confirm-one", name = name)
             }
-            (CloseRequest::CloseFolder, None) => {
+            (CloseRequest::CloseFolder(_), None) => {
                 t!("terminal-close-folder-confirm-many", count = count)
             }
             (_, Some(name)) => t!("terminal-close-window-confirm-one", name = name),
@@ -790,12 +821,12 @@ impl App {
                 t!("terminal-switch-folder-confirm-detail"),
                 t!("terminal-switch-folder-confirm-button"),
             ),
-            CloseRequest::CloseFolder => (
+            CloseRequest::CloseFolder(_) => (
                 t!("terminal-close-folder-confirm-detail"),
                 t!("cmd-close-folder"),
             ),
             CloseRequest::Tabs(..) => (t!("terminal-close-confirm-detail"), t!("common-close")),
-            CloseRequest::CloseWindow => (
+            CloseRequest::CloseWindow { .. } => (
                 t!("terminal-close-window-confirm-detail"),
                 t!("cmd-close-window"),
             ),
@@ -803,7 +834,7 @@ impl App {
         if self.window.handle.is_some() {
             // macOS 上关闭最后一个窗口时窗口只是隐藏，终端继续运行：先显示窗口，确认框才可见。
             self.show_window();
-            let shown = self.show_confirm(&message, detail, button, move |ok| {
+            let shown = self.show_question(&message, detail, button, move |ok| {
                 Some(UserEvent::TerminalQuit(ok))
             });
             // 没有弹出时不记「正在确认」：否则退出、关窗口一直等一个不会来的回答。这次关闭
@@ -928,15 +959,18 @@ impl App {
     }
 
     /// `busy` 是还在运行的程序：按设置先确认，再关掉终端 `id`（`whole` 为真时连同它所在的
-    /// 整个标签）。
+    /// 整个标签）。插件受管的终端不确认，只收在后台。
     fn confirm_terminal_close(&mut self, id: u16, busy: Option<String>, whole: bool) {
+        if self.terminal_parks_on_close(id) {
+            return self.park_terminal(id);
+        }
         let busy = busy.filter(|_| self.config.terminal_confirm_close != Some(false));
         if let Some(busy) = busy
             && self.window.handle.is_some()
         {
             let message = t!("terminal-close-confirm", name = busy);
             let detail = t!("terminal-close-confirm-detail");
-            self.show_confirm(&message, detail, t!("common-close"), move |ok| {
+            self.show_question(&message, detail, t!("common-close"), move |ok| {
                 ok.then_some(UserEvent::TerminalClose(id, whole))
             });
             return;

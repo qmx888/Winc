@@ -256,6 +256,8 @@ impl App {
     /// 移除一次运行的全部状态，意外退出时记录插件标识与时刻。
     pub(super) fn code_remove(&mut self, plugin: &str, crashed: bool) {
         self.code_language_stop(Some(plugin));
+        // 进程退出后它的建议不再有效。
+        self.forget_code_ghost(Some(plugin));
         let Some(plugins) = &mut self.plugins else {
             return;
         };
@@ -269,7 +271,7 @@ impl App {
         code.staged.retain(|_, s| s.plugin != plugin);
         process.stop();
         let generation = process.generation;
-        let terminals: Vec<(u16, u64)> = process.terminals.alive().collect();
+        let terminals: Vec<(u16, u64)> = process.terminals.handles().collect();
         let followed = std::mem::take(&mut process.followed);
         let problems = (!process.problems.is_empty()).then(|| process.take_problems());
         self.detach_pages(Some(plugin));
@@ -279,6 +281,7 @@ impl App {
         let removed = plugins.code.running.remove(plugin);
         plugins.watch_keys();
         let code = &mut plugins.code;
+        code.note_icons.forget(plugin);
         let marks = code.file_marks.remove(plugin);
         let repaint = marks.is_some()
             || removed
@@ -307,10 +310,38 @@ impl App {
         self.code_asks_tick();
     }
 
+    /// 处理插件 `plugin` 发来的 `$/cancelRequest`：撤销在途任务、差异、终端读取、待保存终端启动与询问。
+    pub(super) fn code_cancel(&mut self, plugin: &str, id: Json, now: Instant) {
+        self.code_language_cancel(plugin, &id);
+        let saved = self
+            .plugin_runtime
+            .command_runs
+            .cancel_pending_terminal(plugin, &id);
+        let Some(process) = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin))
+        else {
+            return;
+        };
+        for job in &mut process.jobs {
+            job.cancel_request(&id);
+        }
+        process.diffs.cancel_request(&id);
+        if process.terminals.cancel(&id) || saved {
+            let (code, message) = host::cancelled();
+            process.send(messages::error_response(id.clone(), code, &message), now);
+        }
+        if process.asking.as_ref().is_some_and(|a| a.id == id) {
+            process.asking = None;
+            let (code, message) = host::cancelled();
+            process.send(messages::error_response(id, code, &message), now);
+            self.code_asks_tick();
+        }
+    }
+
     /// 关闭窗口或停用模块时撤销所有启动、任务及文档订阅。
     pub(crate) fn stop_code_plugins(&mut self) {
         self.code_language_stop(None);
         self.code_forget_problems();
+        self.forget_code_ghost(None);
         let Some(plugins) = &mut self.plugins else {
             return;
         };
@@ -320,7 +351,7 @@ impl App {
         for (id, process) in &mut plugins.code.running {
             process.stop();
             plugins_stopped.push(id.clone());
-            terminals.extend(process.terminals.alive());
+            terminals.extend(process.terminals.handles());
             usage.extend(plugins.pages.release_assets(id));
         }
         let mut code = std::mem::take(&mut plugins.code);

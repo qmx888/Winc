@@ -412,9 +412,8 @@ impl App {
     }
 
     /// 程序在终端中运行时，返回终端标签的名字。
-    pub(crate) fn debug_terminal(&self) -> Option<String> {
-        let session = self.debug.sessions.first()?;
-        session.terminal.then(|| debuggee_tab(&session.entry))
+    pub(crate) fn debug_terminal(&self) -> Option<&str> {
+        self.debug.sessions.first()?.terminal.as_deref()
     }
 
     /// 返回第 `index` 个线程的名字，以及它是否选中。
@@ -465,7 +464,7 @@ impl App {
                     None => format!("{} = {value}", node.name),
                 });
             }
-            DebugHit::CopyVariable(_) => return Some(t!("common-copy").to_owned()),
+            DebugHit::CopyVariable(_) => return Some(Action::Copy.title().to_owned()),
             DebugHit::CopyOutput => return Some(t!("debug-copy-output").to_owned()),
             DebugHit::ClearOutput => return Some(t!("debug-clear-output").to_owned()),
             DebugHit::Choose

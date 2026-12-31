@@ -7,6 +7,7 @@
 //! 输入的文字仍写入文档，列表只处理 ↑↓、回车、Tab 和 Esc。模糊匹配的文件来自快速打开的文件表，
 //! 不另外遍历磁盘。
 
+use winc_keymap::{Action, KeyCode, Mods, Stroke};
 use winc_preview::markdown::paragraph::Target;
 use winit::keyboard::{Key, NamedKey};
 
@@ -113,14 +114,14 @@ impl App {
         }
         let now = self.editor.active().map(|d| (d.id, d.revision));
         if let Some((id, _, Kind::LanguageServer)) = self.preview.markdown.suggest.at {
-            if now.is_some_and(|(active, _)| active == id)
-                && self.editor.active().is_some_and(|doc| {
-                    doc.lsp_attached()
-                        || self.snippets_for_language(doc.highlighter.language().id)
-                        || self.code_completion_declared(doc)
-                        || self.is_manifest(doc.id)
+            if self.typing_code()
+                && self.typed_document().is_some_and(|doc| {
+                    doc.id == id
+                        && (doc.lsp_attached()
+                            || self.snippets_for_language(doc.highlighter.language().id)
+                            || self.code_completion_declared(doc)
+                            || self.is_manifest(doc.id))
                 })
-                && self.focus == Focus::Editor
             {
                 return;
             }
@@ -273,24 +274,51 @@ impl App {
         Some((doc.id, doc.revision, start, kind, query))
     }
 
-    /// 列表画出来了时处理不带修饰键的 ↑↓（换选中的一项）、回车和 Tab（写入）、Esc（关掉），
-    /// 返回是否处理了这个键。
+    /// 只在快捷键仍绑定到上下移动时用它选择代码补全候选。此时 Vim 映射、插件和
+    /// 两段组合键已经优先处理过。
+    pub(in crate::app) fn suggest_shortcut(&mut self, stroke: Stroke, actions: &[Action]) -> bool {
+        if stroke.mods != Mods::CTRL
+            || !matches!(stroke.key, KeyCode::Char('p' | 'n'))
+            || !matches!(
+                self.preview.markdown.suggest.at,
+                Some((_, _, Kind::LanguageServer))
+            )
+        {
+            return false;
+        }
+        let key = match actions.first() {
+            Some(Action::CursorUp) => NamedKey::ArrowUp,
+            Some(Action::CursorDown) => NamedKey::ArrowDown,
+            _ => return false,
+        };
+        self.suggest_key(&Key::Named(key))
+    }
+
+    /// 处理列表的方向键、回车、Tab 和 Esc，返回是否已处理。
     ///
     /// 输入法正在组字、Vim 不在插入模式时不接管：按键交给输入法和 Vim。
     pub(in crate::app) fn suggest_key(&mut self, key: &Key) -> bool {
-        let m = self.pointer.modifiers;
-        let modified = m.shift_key() || m.control_key() || m.alt_key() || m.super_key();
-        let shown = self.hits.suggest_card.is_some();
-        let composing = !self.preedit_at(Focus::Editor).is_empty();
-        if self.focus != Focus::Editor || !shown || modified || composing || !self.vim_typing() {
+        if self.hits.suggest_card.is_none()
+            || !self.typing_code()
+            || !self.preedit_at(self.focus).is_empty()
+            || !self.ime.field_preedit.is_empty()
+            || !self.vim_typing()
+        {
             return false;
         }
         if matches!(
             self.preview.markdown.suggest.at,
             Some((_, _, Kind::LanguageServer))
         ) {
+            self.sync_code_boxes();
             match key {
-                Key::Named(NamedKey::Escape) => return self.escape_lsp_completion(),
+                Key::Named(NamedKey::Escape) => {
+                    let handled = self.escape_lsp_completion();
+                    if handled {
+                        self.vim_escape_insert();
+                    }
+                    return handled;
+                }
                 Key::Named(NamedKey::Tab | NamedKey::Enter) => self.refresh_completion_before_key(),
                 Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => {
                     self.refresh_completion_before_key();
@@ -300,7 +328,7 @@ impl App {
             }
         }
         let suggest = &mut self.preview.markdown.suggest;
-        let Some((id, start, kind)) = suggest.at else {
+        let Some((_, _, kind)) = suggest.at else {
             return false;
         };
         let n = suggest.hits.len();
@@ -371,7 +399,7 @@ impl App {
                 self.accept_suggest(selected);
             }
             Key::Named(NamedKey::Escape) => {
-                (suggest.at, suggest.dismissed) = (None, Some((id, start)));
+                self.dismiss_suggest();
             }
             _ => return false,
         }
@@ -383,8 +411,20 @@ impl App {
         {
             self.note_completion_selection_moved();
         }
+        if matches!(key, Key::Named(NamedKey::Escape)) {
+            self.vim_escape_insert();
+        }
         self.request_redraw();
         true
+    }
+
+    /// 关闭当前打开的建议卡片，并在当前起点处于编辑前不再自动弹出。
+    pub(in crate::app) fn dismiss_suggest(&mut self) {
+        if let Some((id, start, _)) = self.preview.markdown.suggest.at.take() {
+            self.preview.markdown.suggest.dismissed = Some((id, start));
+            self.hits.suggest_card = None;
+            self.request_redraw();
+        }
     }
 
     /// 鼠标 `(x, y)` 在列表上、项数多于可见行数时按滚轮位移 `dy` 滚动列表，返回是否已处理。
@@ -441,6 +481,7 @@ impl App {
             return;
         }
         if let Hit::LanguageServer(row) = hit {
+            self.sync_code_boxes();
             self.accept_lsp_completion(row.index);
             return;
         }

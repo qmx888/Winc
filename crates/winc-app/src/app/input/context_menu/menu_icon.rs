@@ -1,6 +1,7 @@
 //! 菜单项左边的图标：各命令使用的图标种类、图标位的尺寸，以及绘制为菜单使用的图像。
 
 use super::*;
+use crate::app::plugins::sidebar_pages::PageTabSymbol;
 
 /// 文件图标高 15 逻辑像素，描边图标的笔画也可能超过 12 逻辑像素。使用完整的方形图标位，
 /// 避免生成系统菜单图片时裁掉边缘。
@@ -24,6 +25,8 @@ pub(crate) enum MenuIcon {
     PluginFile(usize, icons::FileGlyph, [u32; 2]),
     /// 插件工具栏「更多」菜单第几项所指按钮的图标。
     PluginButton(usize),
+    /// 插件标注菜单第几项的图标。
+    PluginNote(usize),
     /// 描边图标：图标集里的一个图标。
     Stroke(icons::Icon),
     /// 写作命令的图形：与斜杠命令列表里的一样。
@@ -38,6 +41,7 @@ impl MenuIcon {
             | MenuIcon::File(..)
             | MenuIcon::PluginFile(..)
             | MenuIcon::Stroke(_)
+            | MenuIcon::PluginNote(_)
             | MenuIcon::PluginButton(_) => SQUARE_ICON,
             MenuIcon::Folder | MenuIcon::Folders | MenuIcon::Server | MenuIcon::Writing(..) => {
                 MENU_ICON
@@ -63,9 +67,8 @@ impl App {
                 .get(i)
                 .map(|folder| self.recent_menu_icon(folder)),
             MenuCommand::GroupFolder(..) => Some(MenuIcon::Folder),
-            MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => {
-                self.editor.documents.get(i).map(|_| MenuIcon::Tab(i))
-            }
+            MenuCommand::CompareWithTab(id) => self.tab_index(id).map(MenuIcon::Tab),
+            MenuCommand::ShowTab(i) => self.editor.documents.get(i).map(|_| MenuIcon::Tab(i)),
             MenuCommand::UseLanguage(_) | MenuCommand::UsePlainText => {
                 let language = match command {
                     MenuCommand::UseLanguage(i) => self.editor.languages().get(i).copied()?,
@@ -76,6 +79,10 @@ impl App {
             }
             MenuCommand::PluginContribution(i) => self.plugin_menu_icon(i).map(MenuIcon::Stroke),
             MenuCommand::PluginButton(i) => self.plugin_button_icon(i),
+            MenuCommand::PageOption(i) => {
+                self.note_menu_icon(i)?;
+                Some(MenuIcon::PluginNote(i))
+            }
             // 块把手菜单里的各项：复制、剪切、粘贴、删除、插入块与转换的目标。
             MenuCommand::MarkdownBlock(op) => op.icon(),
             _ => None,
@@ -88,6 +95,14 @@ impl App {
         match self.plugin_file_icon(name) {
             Some(index) => MenuIcon::PluginFile(index, glyph, colors),
             None => MenuIcon::File(glyph, colors),
+        }
+    }
+
+    /// 打开着的插件标注菜单第 `index` 项的图标。
+    fn note_menu_icon(&self, index: usize) -> Option<PageTabSymbol> {
+        match &self.overlays.context_menu.as_ref()?.target {
+            MenuTarget::PluginNotes(menu) => menu.icon(index),
+            _ => None,
         }
     }
 
@@ -132,6 +147,12 @@ impl App {
             MenuIcon::PluginButton(index) => {
                 self.draw_plugin_button_icon(frame, index, Rect::new(x, y, w, h), clip);
             }
+            MenuIcon::PluginNote(index) => {
+                if let Some(icon) = self.note_menu_icon(index) {
+                    let center = (x + w / 2.0, y + h / 2.0);
+                    self.draw_page_tab_symbol(frame, &icon, center, monochrome, clip);
+                }
+            }
             MenuIcon::Folder => icons::folder(frame, (x, y), false, self.palette.folder, clip),
             MenuIcon::Folders => icons::folders(frame, (x, y), self.palette.folder, clip),
             MenuIcon::File(glyph, [dark, light]) => {
@@ -140,7 +161,7 @@ impl App {
                 icons::file(frame, (x + 2.0, y + 0.5), glyph, color, clip);
             }
             MenuIcon::PluginFile(index, glyph, [dark, light]) => {
-                if !self.draw_plugin_file_icon(frame, index, (x + w / 2.0, y + h / 2.0), clip) {
+                if !self.draw_plugin_icon(frame, index, (x + w / 2.0, y + h / 2.0), clip) {
                     let color =
                         cpui_render::Color::hex(if self.palette.dark { dark } else { light });
                     icons::file(frame, (x + 2.0, y + 0.5), glyph, color, clip);
@@ -173,7 +194,7 @@ impl App {
                     let name = crate::app::workspace::tab_names::tab_icon_name(doc);
                     let center = (x + 2.0 + icons::FILE_WIDTH / 2.0, y + 8.0);
                     let plugin = self.plugin_file_icon(&name);
-                    if !plugin.is_some_and(|i| self.draw_plugin_file_icon(frame, i, center, clip)) {
+                    if !plugin.is_some_and(|i| self.draw_plugin_icon(frame, i, center, clip)) {
                         let (glyph, color) = self.palette.file_icon(&name);
                         // 文件图标 12 × 15。
                         icons::file(frame, (x + 2.0, y + 0.5), glyph, color, clip);
@@ -211,7 +232,14 @@ impl App {
         let clip = Rect::new(0.0, 0.0, w, h);
         let mut renderer = self.frame.renderer.take()?;
         let image = renderer.draw_transparent(w, h, |frame| {
-            self.draw_menu_icon(frame, icon, (0.0, 0.0), clip);
+            if let MenuIcon::PluginNote(index) = icon {
+                if let Some(symbol) = self.note_menu_icon(index) {
+                    let center = (w / 2.0, h / 2.0);
+                    self.draw_menu_symbol(frame, &symbol, center, self.palette.text_muted, clip);
+                }
+            } else {
+                self.draw_menu_icon(frame, icon, (0.0, 0.0), clip);
+            }
         });
         self.frame.renderer = Some(renderer);
         Some(image)

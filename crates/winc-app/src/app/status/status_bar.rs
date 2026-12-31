@@ -41,6 +41,8 @@ pub enum StatusItem {
     Update,
     /// 只读开关：菜单中可把当前文件或全部文件设为只读，或恢复为可以编辑。
     ReadOnly,
+    /// 状态栏左侧的远程主机标识：完整显示 SSH/WSL/Docker 主机，点击打开远程菜单。
+    Remote,
     /// 代码插件显示的文字项，值为窗口内唯一的序号：点击告知插件。
     Plugin(u64),
 }
@@ -81,6 +83,12 @@ impl App {
         if item == StatusItem::Position {
             return self.open_goto();
         }
+        if item == StatusItem::Remote {
+            if let Some(&(rect, _)) = self.hits.status.iter().find(|&&(_, i)| i == item) {
+                self.open_remote_menu_at(MenuButton::Status(item), rect);
+            }
+            return;
+        }
         if item == StatusItem::Update {
             #[cfg(target_os = "macos")]
             crate::macos::check_for_updates(true);
@@ -114,6 +122,7 @@ impl App {
                 | StatusItem::PluginPanel(_)
                 | StatusItem::Debug
                 | StatusItem::Update
+                | StatusItem::Remote
                 | StatusItem::Plugin(_),
                 _,
             ) => return,
@@ -417,7 +426,7 @@ impl App {
         self.editor.redetect_active_language();
     }
 
-    /// 扩展名设置改变时按本窗口的规则重新识别，保留手动选择的语言。
+    /// 文件类型关联改变时按本窗口的规则重新识别，保留手动选择的语言。
     pub(in crate::app) fn extension_languages_changed(&mut self) {
         install_extension_languages(&self.config);
         if !self.editor.refresh_languages() {
@@ -439,10 +448,8 @@ impl App {
     }
 }
 
-/// 把配置 `config` 中扩展名所用的语言交给语法高亮，此后按文件名识别语言时都按它识别。
+/// 将用户的文件类型关联用于语言识别。
 pub(crate) fn install_extension_languages(config: &winc_config::Config) {
     let pairs = config.extension_languages.iter();
-    winc_syntax::set_extension_languages(
-        pairs.map(|(extension, id)| (extension.as_str(), id.as_str())),
-    );
+    winc_syntax::set_extension_languages(pairs.map(|(key, id)| (key.as_str(), id.as_str())));
 }

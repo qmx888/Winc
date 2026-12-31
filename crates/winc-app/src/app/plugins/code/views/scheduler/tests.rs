@@ -45,6 +45,10 @@ fn older_ink_confirmation_does_not_discard_a_new_version() {
 }
 
 fn page() -> (App, DocumentId) {
+    page_with(NODE, 1)
+}
+
+fn page_with(node: &str, count: usize) -> (App, DocumentId) {
     let mut app = App::for_test(Editor::default(), Config::default());
     app.plugins = Some(Box::default());
     app.code_fake_start(PLUGIN, "test");
@@ -53,7 +57,6 @@ fn page() -> (App, DocumentId) {
     let (doc, _) = app
         .open_page_tab(PLUGIN, "list", Some(&path), "ink")
         .unwrap();
-    let node = NODE;
     app.code_message(
         PLUGIN,
         &format!(r#"{{"method":"winc/render","params":{{"page":"list","nodes":[{{"type":"input","id":"cell"}},{node}]}}}}"#),
@@ -68,8 +71,9 @@ fn page() -> (App, DocumentId) {
     )
     .unwrap();
     let m = &mut app.views_mut().unwrap().mounts[0];
+    let sheet = Json::parse(r#"{"width":600,"height":800}"#).unwrap();
     m.book = Book::read(
-        &Json::parse(r#"{"pages":[{"width":600,"height":800}]}"#).unwrap(),
+        &Json::object([("pages", Json::Array(vec![sheet; count]))]),
         &spec,
     );
     m.origin = Some(Default::default());
@@ -80,6 +84,66 @@ fn page() -> (App, DocumentId) {
     )));
     app.sync_ink(doc, 0, false);
     (app, doc)
+}
+
+/// 一次跨页标注必须完整入队，失败时保留选区及先前的编辑。
+#[test]
+fn cross_page_markup_is_atomic() {
+    let (mut app, doc) = page_with(
+        r#"{"type":"documentView","id":"ink","height":320,"version":1,"formats":["rgbaBase64"],"features":["annotations","text"],"tools":[{"kind":"highlight"}]}"#,
+        3,
+    );
+    let spec = app.views().unwrap().mounts[0].spec.clone();
+    let area = Rect::new(0., 0., 364., 320.);
+    app.paint_document(doc, &"ink".into(), &spec, (area, area, 1.), |_, _| {})
+        .unwrap();
+    app.finish_document_frame();
+    app.pointer.mouse = (82., 82.);
+    let value = Json::parse(r#"{"start":0,"next":null,"text":"x","runs":[{"start":0,"end":1,"line":0,"level":0,"direction":"ltr","quad":[0,0,1,0,1,1,0,1],"clusters":[[1,0,1]]}]}"#).unwrap();
+    let load = |app: &mut App, index, geometry| {
+        let key = text::Key {
+            index,
+            start: 0,
+            geometry,
+        };
+        let mut layer = Box::<text::Layer>::default();
+        layer.extend(&value, key, 3).unwrap();
+        let v = app.views_mut().unwrap();
+        v.mounts[0].accept(layer, key, &mut v.layers);
+    };
+    let mark = |app: &mut App| {
+        assert!(app.press_document(doc));
+        app.views_mut().unwrap().mounts[0].text.selection = Some(((0, 0), (2, 1)));
+        app.release_document(doc);
+        let m = &app.views().unwrap().mounts[0];
+        (
+            m.edit.as_ref().unwrap().queue.len(),
+            m.text.selection.is_some(),
+        )
+    };
+    load(&mut app, 0, true);
+    load(&mut app, 2, true);
+    assert_eq!(mark(&mut app), (0, true));
+    load(&mut app, 1, false);
+    assert_eq!(mark(&mut app), (0, true));
+    load(&mut app, 1, true);
+    let e = app.views_mut().unwrap().mounts[0].edit.as_mut().unwrap();
+    for _ in 0..31 {
+        assert!(e.push(Operation {
+            kind: "undo",
+            index: 0,
+            mark: None,
+            delta: (0., 0.)
+        }));
+    }
+    assert_eq!(mark(&mut app), (31, true));
+    app.views_mut().unwrap().mounts[0]
+        .edit
+        .as_mut()
+        .unwrap()
+        .queue
+        .clear();
+    assert_eq!(mark(&mut app), (3, false));
 }
 
 /// 窗格宽度不同时，首个批注落点和两组图块均属于同一个快照。
@@ -235,4 +299,94 @@ fn exit_preserves_fields_and_annotations_on_either_side_of_decode() {
         assert_eq!(text.matches("rectangle").count(), 1);
         assert_eq!(text.contains(r#""pending":true"#), pending);
     }
+}
+
+const PREVIEW: &str =
+    r#"{"type":"documentView","id":"out","height":320,"version":1,"formats":["rgbaBase64"]}"#;
+
+/// 登记一个跟随源文档的视图，每次排版只有一页。
+fn preview() -> (App, DocumentId) {
+    let mut app = App::for_test(Editor::default(), Config::default());
+    app.plugins = Some(Box::default());
+    app.code_fake_start(PLUGIN, "test");
+    app.code_fake_file_page(PLUGIN, "list", &[]);
+    let (doc, _) = app.open_plugin_page(PLUGIN, "list", "out").unwrap();
+    app.code_message(
+        PLUGIN,
+        &format!(r#"{{"method":"winc/render","params":{{"page":"list","nodes":[{PREVIEW}]}}}}"#),
+    );
+    show(&mut app, doc);
+    app.views_mut().unwrap().mounts[0].live = Some(Box::new(live::Live::new(doc)));
+    (app, doc)
+}
+
+/// 绘制一帧，返回各个图块的首字节。
+fn show(app: &mut App, doc: DocumentId) -> Vec<u8> {
+    let spec = declaration(&Json::parse(PREVIEW).unwrap(), |_| None).unwrap();
+    let area = Rect::new(0., 0., 364., 320.);
+    let mut seen = Vec::new();
+    app.paint_document(doc, &"out".into(), &spec, (area, area, 1.), |_, p| {
+        if let Paint::Pixels(p) = p {
+            seen.push(p.rgba[0]);
+        }
+    })
+    .unwrap();
+    app.finish_document_frame();
+    seen
+}
+
+fn lay_out(app: &mut App, pages: &str) {
+    let mut views = app.plugins.as_mut().unwrap().code.views.take().unwrap();
+    assert!(views.start(app, 0, Kind::Layout, Instant::now()));
+    let id = views.jobs.last().unwrap().id;
+    app.plugins.as_mut().unwrap().code.views = Some(views);
+    let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"pages":[{pages}]}}}}"#);
+    assert!(app.view_reply(PLUGIN, id, Some(body.into())));
+    finish(app);
+}
+
+/// 完成最多 `count` 个图块请求，像素的每个字节均为 `value`。
+fn fill(app: &mut App, count: usize, value: u8) {
+    let v = app.views_mut().unwrap();
+    let wanted = v.mounts[0].raster.wanted.iter().take(count);
+    for tile in wanted.map(|d| d.tile).collect::<Vec<_>>() {
+        let pixels = winc_preview::image::Pixels {
+            width: tile.rect[2],
+            height: tile.rect[3],
+            rgba: vec![value; tile.bytes()],
+        };
+        assert!(v.cache.insert(tile, pixels));
+    }
+}
+
+/// 新版本的可见图块齐全后一次替换旧画面，有图块无法绘制时不停留在旧画面。
+#[test]
+fn a_new_version_replaces_the_old_one_at_once() {
+    const PAGE: &str = r#"{"width":600,"height":800}"#;
+    let (mut app, doc) = preview();
+    lay_out(&mut app, PAGE);
+    show(&mut app, doc);
+    fill(&mut app, 64, 1);
+    let old = show(&mut app, doc);
+    assert!(old.len() > 2 && old.iter().all(|&v| v == 1));
+
+    lay_out(&mut app, PAGE);
+    let new = vec![2; old.len()];
+    let mut now = show(&mut app, doc);
+    assert_eq!(now, old);
+    while !app.views().unwrap().mounts[0].raster.wanted.is_empty() {
+        fill(&mut app, 1, 2);
+        now = show(&mut app, doc);
+        assert!(now == old || now == new, "{now:?}");
+    }
+    assert_eq!(now, new);
+
+    lay_out(&mut app, PAGE);
+    show(&mut app, doc);
+    fill(&mut app, 2, 3);
+    assert_eq!(show(&mut app, doc), new);
+    let m = &mut app.views_mut().unwrap().mounts[0];
+    let tile = m.raster.wanted[0].tile;
+    m.raster.reject(tile, Instant::now());
+    assert!(show(&mut app, doc).contains(&3));
 }

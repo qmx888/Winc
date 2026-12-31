@@ -168,7 +168,7 @@ mod tests {
         assert!(SettingsPage::listed(modules).any(|page| page == SettingsPage::Tools));
         assert_eq!(SettingsPage::Tools.title(), t!("settings-page-tools"));
         assert_eq!(
-            SettingsPage::Tools.first(),
+            SettingsPage::Tools.first(&Listed::default()),
             Setting::ToolAction(ToolAction::NewGlobal)
         );
         assert_eq!(Setting::Tool(1).page(), SettingsPage::Tools);

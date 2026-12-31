@@ -8,6 +8,9 @@ use winc_editor::DocumentId;
 use super::*;
 
 pub(crate) mod controls;
+mod event;
+pub(crate) use event::PageEvent;
+mod item_tree;
 mod media;
 mod retained;
 pub(crate) use retained::Slot;
@@ -16,18 +19,24 @@ mod tree;
 pub(super) use tree::after_removal;
 mod typeset;
 
-pub(crate) use super::interface::Icon as ButtonImage;
+pub(crate) use super::interface::{Icon as ButtonImage, IconPixels};
 use controls::{Controls, InputKind};
+pub(crate) use item_tree::{
+    ItemIcon, ItemTree, MAX_TREE_DEPTH, MAX_TREE_ITEMS, TreeItem, TreeState,
+};
 
 pub(crate) use media::{
     Anim, Blob, DEFAULT_FRAME_MS, Hotspot, MAX_BOX, MAX_FRAMES, MAX_HOTSPOTS, MAX_IMAGE,
     MAX_PIXELS, MAX_SVG, MIN_FRAME_MS, Media, MediaSource, Repeat,
 };
-pub(crate) use shown::{AnimState, MAX_SPAN_LINKS, PageView, Reveal, link_index, link_key};
+pub(crate) use shown::{
+    AnimState, MAX_SPAN_LINKS, PageView, Reveal, link_index, link_key, tab_title, text_mark,
+    title_mark,
+};
 pub(crate) use tree::{
-    MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_INPUTS, MAX_METADATA, MAX_NODES, MAX_PAGE_TEXT,
-    NodeKind, Nodes, PageNode, PageTree, RichText, Span, SpanColor, SpanStyle, TextTarget, Tone,
-    tabs_key,
+    CodeAction, CodeDocument, MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_INPUTS, MAX_METADATA,
+    MAX_NODES, MAX_PAGE_TEXT, MAX_VIEWS, NodeKind, Nodes, PageNode, PageTree, RichText, Span,
+    SpanColor, SpanStyle, TextTarget, Tone, tabs_key,
 };
 pub(super) use typeset::record_controls;
 pub(crate) use typeset::{
@@ -49,7 +58,7 @@ pub(crate) const MAX_LINES: usize = 30;
 pub(crate) const MAX_CODE_TEXT: usize = 100_000;
 
 /// 返回可原样编辑的代码字符数，超长或含不支持的控制字符时拒绝整段文字。
-pub(super) fn code_length(text: &str) -> Option<usize> {
+pub(in crate::app) fn code_length(text: &str) -> Option<usize> {
     if text.len() > 4 * MAX_CODE_TEXT {
         return None;
     }
@@ -89,8 +98,12 @@ pub(crate) enum PageAction {
     Tabs,
     /// 由控件处理按键。
     Control,
+    /// 树形列表，由列表处理按键。
+    Tree,
     /// 动画：开始或暂停播放。
     Anim,
+    /// 画布，按键交给插件。
+    Canvas,
 }
 
 /// 页面的状态。
@@ -196,7 +209,7 @@ impl FileBasis {
 }
 
 /// 文档节点协商后的显示参数。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DocumentSpec {
     /// 按声明顺序保存批注工具。
     pub tools: Option<Arc<[super::code::views::Tool]>>,
@@ -216,6 +229,8 @@ pub(crate) struct DocumentSpec {
     pub raster: bool,
     /// 同时请求的图块数。
     pub parallel: u8,
+    /// 排版编号，与上次不同时预览重新排版同一版本的源文档。
+    pub layout_revision: u64,
 }
 
 /// 窗口中打开的一个插件页面。
@@ -273,6 +288,15 @@ pub(crate) struct PluginPage {
     pub controls: Controls,
 }
 
+/// 插件设置输入框文字后的处理方式。
+pub(super) enum InputUpdate {
+    Refused,
+    Replaced,
+    Inserted,
+    Deferred(PageEvent),
+    Unchanged,
+}
+
 /// 页面上一个输入框的状态。
 #[derive(Debug, Clone)]
 pub(crate) struct PageField {
@@ -296,9 +320,21 @@ pub(crate) struct PageField {
     pub revision: u64,
     /// 禁用时保留文字和撤销记录。
     pub disabled: bool,
+    /// 多行输入框默认最少显示的行数。
+    pub min_lines: u8,
 }
 
 impl PageField {
+    /// 只有待定粘贴的文字分支发生变化时，事件等到该分支生效后才投递。
+    pub(super) fn deferred_event(&self) -> PageEvent {
+        let mut value = self.field.field_value();
+        value.deferred_only = true;
+        PageEvent::Input {
+            id: self.id.clone(),
+            value,
+        }
+    }
+
     /// 只有编辑方式不变时，旧输入框的组字、按键和提交才仍适用于新节点。
     pub(super) fn compatible(&self, tree: &PageTree) -> bool {
         matches!(tree.find(&self.id).map(|n| &n.kind),
@@ -317,7 +353,7 @@ impl PageField {
         id: &str,
         value: &Arc<String>,
         chars: usize,
-        multiline: bool,
+        (multiline, min_lines): (bool, u8),
         kind: InputKind,
         disabled: bool,
         language: Option<&Arc<str>>,
@@ -339,6 +375,7 @@ impl PageField {
             revision: instance,
             kind,
             disabled,
+            min_lines: min_lines.clamp(1, 12),
             changed: false,
             local: false,
         }
@@ -432,6 +469,8 @@ impl PluginPage {
             PageEvent::Activate(id)
             | PageEvent::ViewClick(id, _)
             | PageEvent::Click(id)
+            | PageEvent::ClickItem { id, .. }
+            | PageEvent::Expand { id, .. }
             | PageEvent::Submit { id, .. } => self.editing.persists(id, false),
             PageEvent::Change { id, .. } => self.editing.control(id, self.widget(id)),
             _ => false,
@@ -487,44 +526,60 @@ impl PluginPage {
     }
 
     /// 把普通输入框 `id` 的文字换成 `value`，尚未发出的改动作废。单行输入框中的换行变为
-    /// 空格。找不到普通输入框时返回空，超出文字限额时返回假。
-    pub(crate) fn set_input(
+    /// 空格。找不到普通输入框时返回空。
+    ///
+    /// `insert` 为真时只替换选区，没有选区时在光标处插入，可以撤销。此时不改动禁用的输入框，
+    /// 改动由调用方记录。
+    pub(super) fn set_input(
         &mut self,
         id: &str,
-        value: &Arc<String>,
-        single: &Arc<String>,
+        (value, single): (&Arc<String>, &Arc<String>),
+        insert: bool,
         window: &mut usize,
         room: usize,
-    ) -> Option<bool> {
+    ) -> Option<InputUpdate> {
         let page = self.static_chars() + self.live_chars();
         let input = self
             .inputs
             .iter_mut()
-            .find(|input| input.id == id && input.language.is_none())?;
+            .find(|input| input.id == id && input.language.is_none())
+            .filter(|input| !insert || !input.disabled)?;
         let input = &mut **input;
-        let chars = value.chars().count();
-        if chars > input.chars
-            && (page - input.chars + chars > MAX_PAGE_TEXT
-                || *window - input.chars + chars > WINDOW_FIELD_CHARS
-                || chars - input.chars > room)
+        let kept = if insert {
+            input.chars - input.field.selected_text().chars().count()
+        } else {
+            0
+        };
+        let chars = kept + value.chars().count();
+        if chars > MAX_FIELD_TEXT
+            || chars > input.chars
+                && (page - input.chars + chars > MAX_PAGE_TEXT
+                    || *window - input.chars + chars > WINDOW_FIELD_CHARS
+                    || chars - input.chars > room)
         {
-            return Some(false);
+            return Some(InputUpdate::Refused);
+        }
+        let multiline = input.field.is_multiline();
+        let text = if multiline { value } else { single };
+        if insert {
+            return Some(match input.field.edit(&|field| field.insert_once(text)) {
+                (true, _) => InputUpdate::Inserted,
+                (false, true) if !input.changed => InputUpdate::Deferred(input.deferred_event()),
+                _ => InputUpdate::Unchanged,
+            });
         }
         *window = *window - input.chars + chars;
         self.live = self.live - input.chars + chars;
         input.chars = chars;
-        let text = if input.field.is_multiline() {
+        if multiline {
             self.view.geometry += 1;
             self.view.revision += 1;
-            value
-        } else {
-            single
-        };
+        }
         input.field.set_shared(text.clone());
         input.edited();
         input.changed = false;
         input.local = false;
-        Some(true)
+        Some(InputUpdate::Replaced)
     }
 
     /// 键盘焦点所在的输入框，焦点不在输入框上时返回 `None`。
@@ -610,76 +665,15 @@ impl PluginPage {
                     Some(PageAction::Field)
                 }
                 NodeKind::Tabs { .. } if id == key => Some(PageAction::Tabs),
+                NodeKind::Tree(_) if id == key => Some(PageAction::Tree),
                 NodeKind::Anim(_) if id == key => Some(PageAction::Anim),
+                NodeKind::Canvas(_) if id == key => Some(PageAction::Canvas),
                 kind if id == key && kind.activatable() => Some(PageAction::Activate),
                 _ => None,
             };
         }
         self.stops(Some(key)).pop().map(|(_, action)| action)
     }
-}
-
-/// 页面标签发给插件的事件。
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PageEvent {
-    /// 文档链接的标识、快照和页内位置。
-    ViewClick(String, Json),
-    /// 双击或按回车激活的节点标识。
-    Activate(String),
-    /// 用户改动了控件 `id` 的属性 `property`，`value` 为改动后的值。
-    Change {
-        /// 控件标识。
-        id: String,
-        /// 改动的属性。
-        property: &'static str,
-        /// 改动后的值。
-        value: Json,
-    },
-    /// 点击了标识为该值的按钮。
-    Click(String),
-    /// 点击了 Markdown 中地址为该值的链接，该地址不是网页或邮件地址。
-    ClickUrl(String),
-    /// 用户改动了输入框 `id` 的文字，`value` 为改动后的文字。
-    Input {
-        /// 输入框标识。
-        id: String,
-        /// 输入框的文字。
-        value: crate::field::FieldValue,
-    },
-    /// 用户把文件 `paths` 放到了输入框或容器 `id` 上。
-    Drop {
-        /// 节点标识。
-        id: String,
-        /// 本机的普通文件。
-        paths: Vec<PathBuf>,
-    },
-    /// 用户向输入框 `id` 粘贴了图片。
-    Paste {
-        /// 输入框标识。
-        id: String,
-        /// 图片类型，`image/png` 或 `image/jpeg`。
-        mime: &'static str,
-        /// 图片内容。
-        data: Arc<Vec<u8>>,
-    },
-    /// 用户在输入框 `id` 中按下了它声明的按键 `key`。
-    Key {
-        /// 输入框标识。
-        id: String,
-        /// 按键名，见 [`controls::InputKeys::NAMES`]。
-        key: &'static str,
-    },
-    /// 用户在输入框 `id` 中提交了文字 `value`。
-    Submit {
-        /// 输入框标识。
-        id: String,
-        /// 输入框的文字。
-        value: crate::field::FieldValue,
-    },
-    /// 页面标签已关闭。
-    Closed,
-    /// 用户在插件进程停止后请求重新启动。
-    Restart,
 }
 
 /// 同一进程下的标签和内嵌图片用量，共用同一棵树时只计一次。

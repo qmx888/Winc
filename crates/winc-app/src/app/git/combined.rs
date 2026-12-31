@@ -91,7 +91,8 @@ pub(super) type FileStamp = (u64, Option<winc_backend::fs::Stamp>);
 
 /// `a` 与 `b` 两侧的内容是否都相同。
 fn same_text(a: &DiffView, b: &DiffView) -> bool {
-    a.image.is_none() && b.image.is_none() && a.old.text == b.old.text && a.new.text == b.new.text
+    let text = a.image.is_none() && b.image.is_none();
+    text && a.new.path == b.new.path && a.old.text == b.old.text && a.new.text == b.new.text
 }
 
 /// 本机文件 `path` 现在的大小和修改时间。远端的文件、取不到时为 `None`，不等待远端的应答。
@@ -99,7 +100,7 @@ pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
     if winc_backend::is_remote(path) {
         return None;
     }
-    winc_backend::fs::metadata(path).ok().map(stamp_of)
+    winc_backend::fs::symlink_metadata(path).ok().map(stamp_of)
 }
 
 fn stamp_of(meta: winc_backend::fs::Metadata) -> FileStamp {
@@ -812,7 +813,7 @@ impl App {
         self.spawn_git(UserEvent::GitCombined, move |tool| {
             // 先取大小和修改时间再读：读的时候文件又变了，下次刷新时仍看得出来。
             let stamp = (kind == DiffKind::Whole && revision.is_none() && !submodule)
-                .then(|| winc_backend::fs::metadata(&path).ok().map(stamp_of))
+                .then(|| winc_backend::fs::symlink_metadata(&path).ok().map(stamp_of))
                 .flatten();
             let view = match &tool {
                 Ok(git) => prepare(
@@ -904,11 +905,7 @@ impl App {
                 }
                 Ok(mut view) => {
                     if view.image.is_none() {
-                        arrange(
-                            &mut view,
-                            self.editor.diff_unified,
-                            self.editor.diff_collapse,
-                        );
+                        view.arrange(self.editor.diff_unified, true, self.editor.diff_collapse);
                         self.editor.apply_file_types(&mut view);
                     }
                     if let Body::Ready(old) = &section.body {
@@ -1127,7 +1124,7 @@ impl App {
             self.fetch_diff(&section.path, Target::Preview(seq), section.kind);
             return;
         };
-        view.aligned = false;
+        view.aligned = self.editor.diff_aligned;
         let title = super::diffs::diff_title(&section.path, section.kind);
         let doc = &mut self.editor.documents[index];
         doc.diff = Some(view);
@@ -1242,7 +1239,11 @@ impl App {
     }
 
     /// 同 [`Self::combined_section_frame`]，各段的位置 `starts` 已经算好（逐段查找时只算一次）。
-    fn section_frame_in(&self, starts: &[f64], i: usize) -> Option<(Rect, f64, bool)> {
+    pub(in crate::app) fn section_frame_in(
+        &self,
+        starts: &[f64],
+        i: usize,
+    ) -> Option<(Rect, f64, bool)> {
         let section = self.combined_tab()?.sections.get(i)?;
         let (false, Body::Ready(_)) = (section.folded, &section.body) else {
             return None;
@@ -1486,13 +1487,4 @@ impl App {
         }
         self.request_redraw();
     }
-}
-
-/// 排好一段的差异：按设置单栏（`unified`）或并排，并排时两侧按改动对齐（见
-/// `DiffView::aligned`），按设置折叠（`collapse`）未更改的内容。其余与单独打开这个文件的差异
-/// 相同：右侧可以编辑，可以按块、按行暂存。
-fn arrange(view: &mut DiffView, unified: bool, collapse: bool) {
-    view.aligned = true;
-    view.set_unified(unified);
-    view.set_collapse(collapse, 0);
 }

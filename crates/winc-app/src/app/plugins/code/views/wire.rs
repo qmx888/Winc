@@ -171,29 +171,21 @@ impl Lease {
         {
             return None;
         }
-        let modified = self.valid(bytes)?;
+        let version = self.valid(bytes as u64)?;
         Some(Verified {
             lease: self,
-            bytes,
-            modified,
+            version,
         })
     }
-    fn valid(&self, bytes: usize) -> Option<std::time::SystemTime> {
-        let file = &self.file;
-        let held = file.as_file().metadata().ok()?;
-        let path = fs::symlink_metadata(file.path()).ok()?;
-        if !path.is_file() || path.len != bytes as u64 || held.len() != path.len {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let id = path.unix?;
-            if (held.dev(), held.ino(), held.nlink()) != (id.dev, id.ino, 1) {
-                return None;
-            }
-        }
-        held.modified().ok()
+    fn valid(&self, bytes: u64) -> Option<fs::Metadata> {
+        let held = fs::Metadata::from_file(self.file.as_file()).ok()?;
+        let path = fs::symlink_metadata(self.file.path()).ok()?;
+        (held == path
+            && held.is_file()
+            && held.len == bytes
+            && held.modified.is_some()
+            && held.unix.is_none_or(|u| u.nlink == 1))
+        .then_some(held)
     }
     pub fn pixels(self, result: &Json, token: u64, bytes: usize) -> Option<Vec<u8>> {
         let mut input = self.verified(result, token, bytes)?;
@@ -207,12 +199,11 @@ impl Lease {
 /// 发布前核对同一文件句柄、名称、长度与修改时间。
 pub(in crate::app::plugins::code) struct Verified {
     lease: Lease,
-    bytes: usize,
-    modified: std::time::SystemTime,
+    version: fs::Metadata,
 }
 impl Verified {
     fn check(&self) -> std::io::Result<()> {
-        if self.lease.valid(self.bytes) == Some(self.modified) {
+        if self.lease.valid(self.version.len) == Some(self.version) {
             Ok(())
         } else {
             Err(std::io::ErrorKind::InvalidData.into())
@@ -278,7 +269,7 @@ impl Job {
                 ]);
                 "winc/viewLayout"
             }
-            Kind::Edit(..) => return None,
+            Kind::Edit(..) | Kind::Frame(_) => return None,
             Kind::Objects(i, version, start) => {
                 fields.extend([
                     ("version", number(version)),
@@ -333,15 +324,17 @@ impl Job {
                 "winc/viewLayer"
             }
         };
-        Some(
-            Json::object([
-                ("jsonrpc", string("2.0")),
-                ("id", number(self.id)),
-                ("method", string(method)),
-                ("params", Json::object(fields)),
-            ])
-            .compact(),
-        )
+        Some(self.message(method, fields))
+    }
+
+    pub fn message(&self, method: &str, fields: Vec<(&str, Json)>) -> String {
+        Json::object([
+            ("jsonrpc", string("2.0")),
+            ("id", number(self.id)),
+            ("method", string(method)),
+            ("params", Json::object(fields)),
+        ])
+        .compact()
     }
 }
 
@@ -354,7 +347,38 @@ pub(super) enum Answer {
     Error(Box<live::Failure>, Option<f64>),
     Map(Box<mapping::Response>),
     Pixels(Pixels),
+    /// 画布的新图片，内容没有变化时留空，和插件交出的要复制的文字。
+    Frame(Option<Pixels>, Option<String>),
     Text(Box<text::Layer>),
+}
+
+/// 从 `rgbaFile` 或 `rgbaBase64` 应答读取 `width × height` 像素，校验字节长度。
+pub(super) fn read_pixels(
+    result: &Json,
+    token: u64,
+    lease: Option<Lease>,
+    file: bool,
+    width: u32,
+    height: u32,
+) -> Option<Pixels> {
+    let bytes = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    let rgba = if file {
+        lease?.pixels(result, token, bytes)?
+    } else {
+        let data = result.get("data")?.as_str()?;
+        if data.len() != bytes.div_ceil(3) * 4 {
+            return None;
+        }
+        base64::decode(data)?
+    };
+    (rgba.len() == bytes).then_some(Pixels {
+        width,
+        height,
+        rgba,
+    })
 }
 
 pub(super) fn decode(
@@ -396,27 +420,15 @@ pub(super) fn decode(
         }
         Kind::Vector(_) if body.len() <= 1 << 20 => Answer::Vector(vector::Page::parse(result)?),
         Kind::Vector(_) => return None,
+        Kind::Frame(shot) => {
+            let copied = result.get("clipboard").and_then(Json::as_str);
+            Answer::Frame(shot.read(result, token, lease)?, copied.map(str::to_owned))
+        }
         Kind::Map(_) => Answer::Map(Box::new(mapping::Response::read(result)?)),
         Kind::Tile(d) => {
             let tile = d.tile;
-            let bytes = tile.bytes();
-            let rgba = if spec.file {
-                lease?.pixels(result, token, bytes)?
-            } else {
-                let data = result.get("data")?.as_str()?;
-                if data.len() != bytes.div_ceil(3) * 4 {
-                    return None;
-                }
-                base64::decode(data)?
-            };
-            if rgba.len() != bytes {
-                return None;
-            }
-            Answer::Pixels(Pixels {
-                width: tile.rect[2],
-                height: tile.rect[3],
-                rgba,
-            })
+            let pixels = read_pixels(result, token, lease, spec.file, tile.rect[2], tile.rect[3])?;
+            Answer::Pixels(pixels)
         }
         Kind::Layer(k) => {
             if body.len() > LAYER && result.compact().len() > LAYER {

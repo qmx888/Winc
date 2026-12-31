@@ -204,16 +204,8 @@ pub struct PushRepoEntry {
 
 /// 判断仓库 `root` 的当前分支是否已设置上游跟踪分支。
 pub(in crate::app::git) fn repo_has_upstream(git: &winc_editor::git::Git, root: &Path) -> bool {
-    git.operate(
-        root,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .is_ok()
+    git.resolve_revision(root, "@{upstream}", &Cancel::default())
+        .is_ok()
 }
 
 impl PushRepoEntry {
@@ -221,25 +213,18 @@ impl PushRepoEntry {
     ///
     /// 处于分离头指针或没有可用远程仓库时返回 `None`。
     pub fn read(git: &winc_editor::git::Git, root: &Path, color_index: usize) -> Option<Self> {
-        let branch = git
-            .operate(root, &["symbolic-ref", "--short", "HEAD"])
-            .ok()?
-            .trim()
-            .to_owned();
-        if branch.is_empty() {
-            return None;
-        }
-        let (remote, target) = git.push_destination(root, None)?;
+        let branch = git.current_branch(root, &Cancel::default())?;
+        let dest = git.push_destination_for(root, &branch, None)?;
         let publish = !repo_has_upstream(git, root);
         let intent = if publish {
-            commit::PushIntent::Publish(remote.clone())
+            commit::PushIntent::Publish(dest.0.clone())
         } else {
             commit::PushIntent::Push
         };
-        let dest = (remote.clone(), target.clone());
         let outgoing = PushPreview::outgoing(&intent, Some(&dest));
+        let head = format!("refs/heads/{branch}");
         let commits = git
-            .outgoing(root, outgoing, "HEAD", commit::PUSH_PREVIEW)
+            .outgoing(root, outgoing, &head, commit::PUSH_PREVIEW)
             .unwrap_or_default();
         let checked = commits.total > 0 || publish;
         Some(Self {
@@ -247,8 +232,8 @@ impl PushRepoEntry {
             root: root.to_path_buf(),
             color_index,
             branch,
-            remote,
-            target,
+            remote: dest.0,
+            target: dest.1,
             publish,
             commits,
             checked,
@@ -263,8 +248,7 @@ pub struct PushPreview {
     pub source: commit::PushSource,
     /// 预览中的提交以及据以计算的远程跟踪分支位置。
     pub commits: git::TransferPreview,
-    /// 实际推到的（远程，目标），见 `Git::push_destination`；取不到时为 `None`，对话框按上游或
-    /// 同名分支填写。
+    /// 实际推到的（远程，目标），见 `Git::push_destination`；发布同名分支或无法确定时为 `None`。
     pub destination: Option<(String, String)>,
     /// 多仓库工作区中全部可推送仓库的统一列表（含当前仓库；单仓库或按提交/指定分支推送时为空）。
     pub repos: Vec<PushRepoEntry>,
@@ -286,18 +270,28 @@ impl PushPreview {
     ///
     /// # Errors
     ///
-    /// 读不出会送出的提交时返回 `git` 给出的原因。
+    /// 读不出其他分支的目标或指定提交的预览时返回 `git` 给出的原因。
     pub fn read(
         git: &winc_editor::git::Git,
         root: &Path,
         mut intent: commit::PushIntent,
         source: commit::PushSource,
     ) -> Result<Self, String> {
+        use commit::PushSource;
+        let source = match source {
+            PushSource::Head => git
+                .current_branch(root, &Cancel::default())
+                .map_or(PushSource::Head, PushSource::Current),
+            other => other,
+        };
+        let publish = match &intent {
+            commit::PushIntent::Publish(remote) => Some(remote.as_str()),
+            _ => None,
+        };
         let destination = match &source {
-            commit::PushSource::Branch(name) => {
-                let publish = matches!(intent, commit::PushIntent::Publish(_));
-                let (remote, target) = git.branch_destination(root, name, publish)?;
-                if publish {
+            PushSource::Branch(name) => {
+                let (remote, target) = git.branch_destination(root, name, publish.is_some())?;
+                if publish.is_some() {
                     intent = commit::PushIntent::Publish(remote.clone());
                 }
                 let target = target
@@ -306,27 +300,32 @@ impl PushPreview {
                     .unwrap_or(target);
                 Some((remote, target))
             }
-            _ => git.push_destination(
-                root,
-                match &intent {
-                    commit::PushIntent::Publish(remote) => Some(remote),
-                    _ => None,
-                },
-            ),
+            PushSource::Current(branch) => git.push_destination_for(root, branch, publish),
+            PushSource::Head => None,
+            PushSource::Commit(_) => git.push_destination(root, publish),
         };
         // 发布到的同名分支已存在时按它的位置计算，强制推送据此检查远程分支有没有变化。
         let published = match (&intent, &destination) {
-            (commit::PushIntent::Publish(remote), None) => git
-                .current_branch(root, &Cancel::default())
-                .filter(|branch| {
-                    let tip = git.tracking_tip(root, remote, branch);
-                    tip.is_ok_and(|tip| !tip.is_empty())
-                })
-                .map(|branch| (remote.clone(), branch)),
+            (commit::PushIntent::Publish(remote), None) => {
+                let branch = match &source {
+                    PushSource::Current(branch) => Some(branch.clone()),
+                    _ => git.current_branch(root, &Cancel::default()),
+                };
+                branch
+                    .filter(|name| {
+                        git.tracking_tip(root, remote, name)
+                            .is_ok_and(|tip| !tip.is_empty())
+                    })
+                    .map(|name| (remote.clone(), name))
+            }
             _ => None,
         };
         let outgoing = Self::outgoing(&intent, destination.as_ref().or(published.as_ref()));
-        let commits = git.outgoing(root, outgoing, &source.rev(), commit::PUSH_PREVIEW)?;
+        // 预览失败仍保留已解析的目标，不能把评审引用回退到普通上游分支。
+        let commits = match git.outgoing(root, outgoing, &source.rev(), commit::PUSH_PREVIEW) {
+            Err(e) if matches!(source, PushSource::Commit(_)) => return Err(e),
+            result => result.unwrap_or_default(),
+        };
         Ok(Self {
             intent,
             source,
@@ -336,13 +335,15 @@ impl PushPreview {
         })
     }
 
-    /// 默认目标和手动输入的分支使用相同的预览规则。评审引用没有远程跟踪分支，按上游计算。
+    /// 默认目标与手动输入使用相同的预览规则。Gerrit 评审按实际目标分支预览。
     fn outgoing<'a>(
         intent: &commit::PushIntent,
         target: Option<&'a (String, String)>,
     ) -> git::Outgoing<'a> {
         if let Some((remote, branch)) = target
-            && (!branch.starts_with("refs/") || branch.starts_with("refs/heads/"))
+            && (!branch.starts_with("refs/")
+                || branch.starts_with("refs/heads/")
+                || branch.starts_with(git::REVIEW_PREFIX))
         {
             return git::Outgoing::To { remote, branch };
         }
@@ -398,6 +399,8 @@ pub(crate) struct GitState {
     summaries_running: Option<Cancel>,
     /// 正在运行的读取尚未读到的仓库，读取结束后为 `None`。
     summaries_queue: Arc<Mutex<Option<VecDeque<PathBuf>>>>,
+    /// 合并后的其他仓库刷新请求：到期时刻、受影响的仓库、是否包括引用变化。
+    summaries_due: Option<(Instant, HashSet<PathBuf>, bool)>,
     /// 上次读取全部仓库之后，仓库列表不变时各仓库的状态是否仍可能已变化。
     summaries_stale: bool,
     /// 当前仓库的状态刷新后是否重读其他仓库：变化可能不只发生在当前仓库时为 `true`。
@@ -415,11 +418,11 @@ pub(crate) struct GitState {
     /// 最近一次成功的 `git status`。
     pub status: Option<Status>,
     /// 本地和远程分支（本地分支在前），与状态一起刷新。
-    pub branches: Vec<Branch>,
+    pub branches: Arc<Vec<Branch>>,
     /// 当前仓库的各个标签，最近创建的在前；分支选择器的「标签」一组列出它们。
     pub tags: Vec<String>,
     /// 仓库配置的远程名，与状态一起刷新。
-    pub remotes: Vec<String>,
+    pub remotes: Arc<Vec<String>>,
     /// 仓库配置的远程仓库和地址，与状态一起刷新。
     pub remote_list: Vec<winc_editor::git::Remote>,
     /// 发布当前分支时使用的远程，与状态一起刷新；没有远程时为 `None`。
@@ -537,6 +540,8 @@ pub(crate) struct GitState {
     version_read: HashSet<PathBuf>,
     /// 输出标签的文档标识和已显示的字节数。
     output_shown: Option<(DocumentId, u64)>,
+    /// 输出标签已打开且没有待处理的更新通知。
+    output_ready: Arc<std::sync::atomic::AtomicBool>,
     /// 分支选择器里改变过默认展开状态的目录：（是否远程，目录路径）。
     pub branch_folders: HashSet<(bool, String)>,
 }
@@ -565,6 +570,7 @@ impl Default for GitState {
             summary_divergence: Arc::default(),
             summaries_running: None,
             summaries_queue: Arc::default(),
+            summaries_due: None,
             summaries_stale: false,
             others_wanted: false,
             scanned: Arc::default(),
@@ -573,9 +579,9 @@ impl Default for GitState {
             ignored_repositories: HashMap::new(),
             tool: SharedGit::default(),
             status: None,
-            branches: Vec::new(),
+            branches: Arc::default(),
             tags: Vec::new(),
-            remotes: Vec::new(),
+            remotes: Arc::default(),
             remote_list: Vec::new(),
             publish_remote: None,
             push_target: None,
@@ -618,6 +624,7 @@ impl Default for GitState {
             merge: Default::default(),
             location_all: false,
             output_shown: None,
+            output_ready: Arc::default(),
             push_preview: Arc::default(),
             transfer_commits: Arc::default(),
             clone_check: Arc::default(),
@@ -705,10 +712,10 @@ impl GitState {
         self.push_preview = Arc::default();
         self.transfer_commits = Arc::default();
         self.status = None;
-        self.branches.clear();
+        self.branches = Arc::default();
         self.tags.clear();
         self.refs_version += 1;
-        self.remotes.clear();
+        self.remotes = Arc::default();
         self.remote_list.clear();
         self.publish_remote = None;
         self.push_target = None;
@@ -854,7 +861,20 @@ impl App {
             self.schedule_git_refresh();
         }
         // 其他仓库里的文件变了：重新读取这些仓库的状态，文件树里的标记随之更新。
-        self.git_reread_summaries(others);
+        let refs = rescan || (git && !git_index_only);
+        if self.window.handle.is_none() {
+            if refs {
+                self.update_log_ref_trees(&others);
+            }
+            self.git_reread_summaries(others);
+        } else if !others.is_empty() {
+            let (_, changed, refresh_refs) = self
+                .git
+                .summaries_due
+                .get_or_insert_with(|| (Instant::now() + WATCH_COALESCE, HashSet::new(), false));
+            changed.extend(others);
+            *refresh_refs |= refs;
+        }
     }
 
     /// 在没有前台分支操作或暂存进行时立即刷新状态，否则退回合并节流调度。
@@ -883,22 +903,6 @@ impl App {
                 self.trigger_git_refresh();
             }
             self.git_reread_summaries(others);
-        }
-    }
-
-    /// 安排一次合并节流后的后台刷新；无窗口环境（单元测试）直接同步触发，避免测试等待定时器。
-    pub(super) fn schedule_git_refresh(&mut self) {
-        if self.window.handle.is_none() {
-            self.git_refresh_status();
-            return;
-        }
-        if self.git.running.is_some() {
-            self.git.again = true;
-            return;
-        }
-        let due = Instant::now() + WATCH_COALESCE;
-        if self.git.refresh_due.is_none() {
-            self.git.refresh_due = Some(due);
         }
     }
 
@@ -1021,19 +1025,25 @@ impl App {
         done: UserEvent,
         work: impl FnOnce(Result<Git, Unavailable>) + Send + 'static,
     ) {
+        let resolve = self.git_resolver();
+        self.spawn_blocking_then(done, move || work(resolve()));
+    }
+
+    // 各种后台任务共用配置快照的构造和解析逻辑。
+    #[inline(never)]
+    fn git_resolver(&self) -> impl FnOnce() -> Result<Git, Unavailable> + Send + use<> {
         let (tool, shell) = (self.git.tool.clone(), self.format.formatter.shell().clone());
         let program = self.config.git_path.clone();
         // 共用的 `git` 只在这里取得：是否信任所有仓库、是否借用本机的提交者身份由各副本共用。
         let trust_all = self.config.git_trust_all_repositories == Some(true);
         let identity = self.config.remote_git_identity == Some(true);
-        self.spawn_blocking_then(done, move || {
-            let git = tool.resolve(&shell, program.as_deref());
-            if let Ok(git) = &git {
-                git.trust_all(trust_all);
-                git.borrow_identity(identity);
-            }
-            work(git)
-        });
+        #[inline(never)]
+        move || {
+            let git = tool.resolve(&shell, program.as_deref())?;
+            git.trust_all(trust_all);
+            git.borrow_identity(identity);
+            Ok(git)
+        }
     }
 
     /// 接收后台刷新的结果；成功时同时更新已打开的 Git 差异。
@@ -1042,6 +1052,7 @@ impl App {
         self.git_take_line_counts();
         self.take_push_preview();
         self.take_transfer_commits();
+        self.take_branch_suggestions();
         self.take_clone_check();
         self.take_auto_fetch();
         // 其他仓库的状态由后台直接写入，读完时同样到达这里：列着其他仓库时重新绘制。
@@ -1066,7 +1077,6 @@ impl App {
                 reread = true;
                 continue;
             }
-            let had_refs = outcome.refs.is_some();
             match outcome.status {
                 Ok(status) => {
                     // `HEAD`、分支或标签变化（提交、切换、新建、删除）时，重新读取已打开的日志。
@@ -1075,10 +1085,10 @@ impl App {
                         .status
                         .as_ref()
                         .is_some_and(|old| old.oid != status.oid);
+                    let refs = outcome.refs.as_ref();
+                    let branches_changed = refs.is_some_and(|r| *self.git.branches != r.branches);
                     let refs_moved = self.git.status.is_some()
-                        && outcome.refs.as_ref().is_some_and(|refs| {
-                            self.git.branches != refs.branches || self.git.tags != refs.tags
-                        });
+                        && (branches_changed || refs.is_some_and(|r| self.git.tags != r.tags));
                     let forced_reload = std::mem::take(&mut self.git.logs_outdated);
                     if let Some(watcher) = &self.disk.watcher {
                         watcher.set_own_git_dir(status.git_dir.as_deref());
@@ -1115,15 +1125,21 @@ impl App {
                     }
                     self.carry_checks_in();
                     self.carry_commit_rows(old, rows);
+                    let mut refs_updated = false;
                     if let Some(refs) = outcome.refs {
-                        let before = std::mem::replace(&mut self.git.branches, refs.branches);
+                        refs_updated = true;
+                        let before =
+                            std::mem::replace(&mut self.git.branches, Arc::new(refs.branches));
                         self.prune_favorite_branches();
+                        self.prune_log_trunk_branch();
                         self.git.stashes = refs.stashes;
                         self.git.tags = refs.tags;
                         self.git.recent_branches = refs.recent_branches;
                         self.git.refs_version += 1;
+                        let mut remotes_changed = false;
                         if let Some(cfg) = refs.config {
-                            self.git.remotes = cfg.sync.remotes;
+                            remotes_changed = *self.git.remotes != cfg.sync.remotes;
+                            self.git.remotes = Arc::new(cfg.sync.remotes);
                             self.git.remote_list = cfg.sync.remote_list;
                             self.git.publish_remote = cfg.sync.publish_remote;
                             self.git.pull_rebase = cfg.sync.pull_rebase;
@@ -1153,6 +1169,9 @@ impl App {
                             self.git.commit.message_history_changed();
                         }
                         self.branch_picker_refreshed(&before);
+                        if branches_changed || remotes_changed {
+                            self.refresh_branch_suggestions();
+                        }
                         let mut listed = false;
                         if let Some(worktrees) = refs.worktrees
                             && self.git.worktrees != worktrees
@@ -1180,9 +1199,6 @@ impl App {
                     self.git.missing = false;
                     self.fetch_last_commit();
                     refreshed = true;
-                    if had_refs {
-                        self.start_waiting_logs();
-                    }
                     if forced_reload || head_moved {
                         self.git.log_reload_due = None;
                         self.reload_logs();
@@ -1196,13 +1212,15 @@ impl App {
                         }
                         self.git.commit.history.outdate();
                     }
+                    if refs_updated && self.git.log_reload_due.is_none() {
+                        self.sync_log_trunks();
+                    }
                 }
                 Err(e) => {
                     self.git.status = None;
                     self.git.decorations.clear();
                     self.git.problem = Some(e);
                     self.git.missing = outcome.missing;
-                    self.start_waiting_logs();
                 }
             }
             self.git.generation += 1;
@@ -1450,7 +1468,9 @@ impl App {
     /// 没有其他标签打开同一文件时，同时释放该文件在 `HEAD` 中的内容（基准）；日志都已关闭时，日志
     /// 的位置回到设置（见 [`App::settle_log_placement`]）。
     pub(super) fn forget_git_document(&mut self, id: DocumentId, path: Option<&Path>) {
-        self.git.output_shown = self.git.output_shown.filter(|&(doc, _)| doc != id);
+        if self.git.output_shown.is_some_and(|(doc, _)| doc == id) {
+            self.stop_git_output();
+        }
         self.git.blame.forget(id);
         self.git.log.forget(id);
         self.settle_log_placement();

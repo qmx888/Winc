@@ -24,20 +24,47 @@ impl App {
     /// 返回命令 `command` 的菜单项文字。
     pub(crate) fn menu_label(&self, command: MenuCommand) -> MenuLabel {
         match command {
+            MenuCommand::SearchTool(tool) => MenuLabel::plain(self.panel_tool_label(tool)),
             MenuCommand::PageOption(i) => {
                 let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
                 match target {
                     Some(MenuTarget::PreviewProviders(_, options, _)) => {
                         MenuLabel::plain(options.get(i).map_or("", |(_, s)| s.as_str()))
                     }
-                    Some(MenuTarget::PageSelect(_, _, options, _)) => {
-                        MenuLabel::plain(options.get(i).map_or("", String::as_str))
+                    Some(MenuTarget::PageSelect(_, _, options, _, notes, _)) => MenuLabel {
+                        subtitle: notes.as_ref().and_then(|notes| notes.get(i)?.clone()),
+                        ..MenuLabel::plain(options.get(i).map_or("", String::as_str))
+                    },
+                    Some(MenuTarget::PageCopy(_, _, items)) => {
+                        MenuLabel::plain(items.get(i).map_or("", |(_, text)| text.as_str()))
                     }
+                    Some(MenuTarget::PluginNotes(menu)) => MenuLabel::plain(menu.title(i)),
                     _ => MenuLabel::plain(""),
                 }
             }
             MenuCommand::PluginContribution(index) => {
                 MenuLabel::plain(self.plugin_menu_title(index))
+            }
+            MenuCommand::Font(i) | MenuCommand::FallbackFont(i)
+                if winc_i18n::locale() == winc_i18n::Locale::ZhCn =>
+            {
+                // 保留主名供检索和区分同名字体。写入配置仍使用字体索引对应的主名。
+                let Some(family) = cpui_render::installed_fonts().get(i) else {
+                    return MenuLabel::plain("");
+                };
+                let alias = family.aliases.iter().find(|name| {
+                    name.as_str() != family.name
+                        && name.chars().any(|c| matches!(c, '㐀'..='䶿' | '一'..='鿿'))
+                        && !name.chars().any(|c| matches!(c, 'ぁ'..='ヿ' | '가'..='힣'))
+                });
+                MenuLabel {
+                    title: alias.map_or_else(
+                        || family.name.clone(),
+                        |name| format!("{name} ({})", family.name),
+                    ),
+                    subtitle: None,
+                    tooltip: None,
+                }
             }
             MenuCommand::Locale(i) => MenuLabel::plain(
                 self.locale_choices()
@@ -56,6 +83,26 @@ impl App {
                     .and_then(|c| c.list(id))
                     .map_or("", |l| l.name.as_str());
                 MenuLabel::plain(name)
+            }
+            MenuCommand::GitResolveConflict(side) => {
+                let root = match self.overlays.context_menu.as_ref().map(|m| &m.target) {
+                    Some(MenuTarget::CommitFile(root, _)) => Some(root.as_path()),
+                    _ => self.git.root.as_deref(),
+                };
+                let targets = root
+                    .and_then(|r| self.status_in(r, winc_editor::git::Status::conflict_targets))
+                    .unwrap_or([None, None]);
+                let title = match side {
+                    winc_editor::git::ConflictSide::Ours => match targets[0].as_deref() {
+                        Some(target) => t!("git-conflict-use-current-target", target = target),
+                        None => t!("git-conflict-use-current").to_owned(),
+                    },
+                    winc_editor::git::ConflictSide::Theirs => match targets[1].as_deref() {
+                        Some(target) => t!("git-conflict-use-incoming-target", target = target),
+                        None => t!("git-conflict-use-incoming").to_owned(),
+                    },
+                };
+                MenuLabel::plain(&title)
             }
             MenuCommand::PluginButton(index) => MenuLabel::plain(&self.plugin_button_title(index)),
             MenuCommand::OpenWith(index) => MenuLabel::plain(&self.open_with_label(index)),
@@ -105,9 +152,25 @@ impl App {
             // 块把手菜单里的各项：标题随操作而定。
             MenuCommand::MarkdownBlock(op) => MenuLabel::plain(op.label()),
             MenuCommand::GroupFolder(i, j) => self.group_folder_label(i, j),
-            MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => self.tab_list_label(i),
-            MenuCommand::CompareWithActive => {
-                let name = self.editor.active().map(|doc| doc.name().into_owned());
+            MenuCommand::ShowTab(i) => self.tab_list_label(i),
+            MenuCommand::CompareWithTab(id) => self
+                .tab_index(id)
+                .map_or_else(|| MenuLabel::plain(""), |i| self.tab_list_label(i)),
+            MenuCommand::ShowTableSheet(i) => {
+                let name = self
+                    .active_table()
+                    .and_then(|v| v.table())
+                    .and_then(|t| t.sheets.get(i))
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
+                if name.is_empty() {
+                    MenuLabel::plain(&t!("preview-table-sheet", number = i + 1))
+                } else {
+                    MenuLabel::plain(name)
+                }
+            }
+            MenuCommand::CompareWithActive(id) => {
+                let name = self.editor.document(id).map(|doc| doc.name().into_owned());
                 let name = name.unwrap_or_default();
                 MenuLabel::plain(&t!("menu-compare-with-tab", name = name))
             }
@@ -182,6 +245,31 @@ impl App {
             } else {
                 t!("menu-git-unstage")
             }),
+            MenuCommand::GitCommitFile => {
+                let label = match self.overlays.context_menu.as_ref().map(|m| &m.target) {
+                    Some(MenuTarget::Tree(path)) => {
+                        let ws = self.editor.workspace.as_ref();
+                        if path.is_some() && ws.is_some_and(|w| w.multi_selected()) {
+                            t!("menu-git-commit-selected")
+                        } else {
+                            let is_file = path.as_deref().is_some_and(|p| {
+                                ws.is_some_and(|w| {
+                                    !w.is_folder_row(p)
+                                        && w.row_of(p)
+                                            .is_some_and(|i| w.rows()[i].kind == EntryKind::File)
+                                })
+                            });
+                            if is_file {
+                                t!("menu-git-commit-file")
+                            } else {
+                                t!("menu-git-commit-dir")
+                            }
+                        }
+                    }
+                    _ => t!("menu-git-commit-file"),
+                };
+                MenuLabel::plain(label)
+            }
             MenuCommand::TerminalDock => {
                 let title = if self.terminal_group_right() {
                     t!("terminal-dock-bottom")
@@ -194,21 +282,32 @@ impl App {
                     tooltip: None,
                 }
             }
+            MenuCommand::TerminalPosition(right) | MenuCommand::TerminalTabPosition(right)
+                if matches!(
+                    self.overlays.context_menu.as_ref().map(|m| &m.target),
+                    Some(MenuTarget::TerminalMore(..))
+                ) =>
+            {
+                let key = match (command, right) {
+                    (MenuCommand::TerminalPosition(_), true) => t!("terminal-dock-right"),
+                    (MenuCommand::TerminalPosition(_), false) => t!("terminal-dock-bottom"),
+                    (_, true) => t!("terminal-tabs-right"),
+                    (_, false) => t!("terminal-tabs-top"),
+                };
+                MenuLabel::plain(key)
+            }
             MenuCommand::PickSearchHistory(i) => {
-                let title = self
-                    .state
-                    .search_history
-                    .get(i)
-                    .map(|q| {
-                        let single: String =
-                            q.chars().map(|c| if c == '\n' { '↵' } else { c }).collect();
-                        if single.chars().count() > 48 {
-                            format!("{}…", single.chars().take(48).collect::<String>())
-                        } else {
-                            single
-                        }
-                    })
-                    .unwrap_or_default();
+                let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
+                let Some(MenuTarget::SearchHistory(_, queries)) = target else {
+                    return MenuLabel::plain("");
+                };
+                let query = queries.get(i).map_or("", String::as_str);
+                let text = crate::field::single_line(query);
+                let mut chars = text.chars();
+                let mut title: String = chars.by_ref().take(48).collect();
+                if chars.next().is_some() {
+                    title.push('…');
+                }
                 MenuLabel {
                     title,
                     subtitle: None,
@@ -238,6 +337,28 @@ impl App {
                     title: shell.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
                     subtitle: shell.map(|s| s.command),
                     tooltip: None,
+                }
+            }
+            MenuCommand::PickTerminal(index, pane) => {
+                let Some(tab) = self.terminal.tabs.get(index) else {
+                    return MenuLabel::plain("");
+                };
+                match pane {
+                    None => MenuLabel {
+                        title: tab.label().to_owned(),
+                        subtitle: tab.group_status_text(),
+                        tooltip: None,
+                    },
+                    Some(at) => {
+                        let Some(p) = tab.split_order().get(at).copied() else {
+                            return MenuLabel::plain("");
+                        };
+                        MenuLabel {
+                            title: format!("{} · {}", at + 1, p.label()),
+                            subtitle: p.status_text(),
+                            tooltip: None,
+                        }
+                    }
                 }
             }
             MenuCommand::Zoom(i) => MenuLabel {
@@ -458,6 +579,10 @@ impl App {
             MenuCommand::GitBranch(BranchOp::ToggleFavorite, i) => match self.git.branches.get(i) {
                 Some(b) if self.is_favorite_branch(b) => t!("git-branch-unfavorite").to_owned(),
                 _ => t!("git-branch-favorite").to_owned(),
+            },
+            MenuCommand::GitBranch(BranchOp::ToggleLogTrunk, i) => match self.git.branches.get(i) {
+                Some(b) if self.is_log_trunk_branch(b) => t!("git-branch-unpin-trunk").to_owned(),
+                _ => t!("git-branch-pin-trunk").to_owned(),
             },
             MenuCommand::GitContinue | MenuCommand::GitAbort => {
                 use winc_editor::git::Operation;

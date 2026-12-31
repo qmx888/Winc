@@ -1,7 +1,8 @@
 //! 代码框的折行和语法着色。折行随文字和尺寸更新，着色只在绘制时计算。
 
 use super::*;
-use crate::plugin_page::{FieldLines, FieldPaint};
+use crate::plugin_page::{CellTokens, FieldLines, FieldPaint};
+use crate::view::editor::{severity_color, underline_rect};
 use winc_syntax::TokenKind;
 
 use crate::app::plugins::pages::{MAX_HIGHLIGHT, MAX_LINES};
@@ -22,7 +23,12 @@ impl FieldPaint {
         } else {
             wrap.caret.unwrap_or(wrap.preedit_span.1).0
         };
-        let room = height(wrap, input.language.is_some()) - 2.0 * FIELD_PAD;
+        let min_rows = if input.language.is_some() {
+            1
+        } else {
+            usize::from(input.min_lines)
+        };
+        let room = height(wrap, input.language.is_some(), min_rows) - 2.0 * FIELD_PAD;
         let top = row as f32 * AREA_LINE;
         let max = (wrap.lines() as f32 * AREA_LINE - room).max(0.0);
         let scroll = field
@@ -47,7 +53,7 @@ impl FieldPaint {
             } else {
                 chars.min(measured + 8192)
             };
-            8192 + span * 64 + bytes * 12
+            8192 + span * 64 + bytes * 14
         } else {
             1024 + chars * 32 + bytes
         };
@@ -150,11 +156,16 @@ impl FieldPaint {
             }
             self.used = true;
             lines.materialise(field, limit);
+            let min_rows = if code {
+                1
+            } else {
+                usize::from(input.min_lines)
+            };
             if lines.wrap.end < lines.wrap.display.len() && lines.wrap.lines() < limit {
                 let rows = area_rows(frame, font, width, &lines.wrap.display, limit);
-                rows.max(if code { 1 } else { FIELD_LINES.0 }) as f32 * AREA_LINE + 2.0 * FIELD_PAD
+                rows.max(min_rows) as f32 * AREA_LINE + 2.0 * FIELD_PAD
             } else {
-                height(&lines.wrap, code)
+                height(&lines.wrap, code, min_rows)
             }
         } else {
             if stable
@@ -166,8 +177,13 @@ impl FieldPaint {
             self.lines = None;
             self.follow = None;
             let limit = if code { MAX_LINES } else { FIELD_LINES.1 };
+            let min_rows = if code {
+                1
+            } else {
+                usize::from(input.min_lines)
+            };
             let rows = area_rows(frame, font, width, field.text(), limit);
-            rows.max(if code { 1 } else { FIELD_LINES.0 }) as f32 * AREA_LINE + 2.0 * FIELD_PAD
+            rows.max(min_rows) as f32 * AREA_LINE + 2.0 * FIELD_PAD
         };
         self.measured = Some((input.revision, width, font, scale, cell, h));
         h
@@ -193,39 +209,49 @@ impl FieldPaint {
                 field,
                 &layout.wrap,
                 focused,
-                (layout.font, placeholder, None),
+                (layout.font, placeholder, None, None),
             );
         };
         if self
             .tokens
             .as_ref()
-            .is_none_or(|(rev, lang, _)| *rev != input.revision || lang != language)
+            .is_none_or(|tokens| tokens.revision != input.revision || tokens.language != *language)
         {
-            self.tokens = None;
-            let result = Arc::new(std::sync::OnceLock::new());
-            let target = Arc::downgrade(&result);
-            let lang = language.clone();
-            if input.chars > MAX_HIGHLIGHT {
-                let _ = result.set(Vec::new());
-                self.tokens = Some((input.revision, language.clone(), result));
-            } else if let Some(tasks) = app.page_painting()
+            let old = (self.tokens.take()).filter(|tokens| tokens.language == *language);
+            let short = input.chars <= MAX_HIGHLIGHT;
+            let text = if short {
+                field.snapshot()
+            } else {
+                Arc::default()
+            };
+            let tokens = CellTokens {
+                revision: input.revision,
+                language: language.clone(),
+                started: !short,
+                result: Arc::default(),
+                interim: old.map_or_else(Vec::new, |old| shifted(old.kinds(), &old.text, &text)),
+                text,
+            };
+            self.tokens = Some(tokens);
+        }
+        if let Some(tokens) = &mut self.tokens {
+            if !tokens.started
+                && let Some(tasks) = app.page_painting()
                 && tasks.available()
             {
-                let text = field.snapshot();
-                if tasks.start(move || {
+                let target = Arc::downgrade(&tokens.result);
+                let (lang, text) = (language.clone(), Arc::clone(&tokens.text));
+                tokens.started = tasks.start(move || {
                     if let Some(target) = target.upgrade() {
                         let _ = target.set(highlight(&lang, &text));
                     }
-                }) {
-                    self.tokens = Some((input.revision, language.clone(), result));
-                }
+                });
+            }
+            if !tokens.interim.is_empty() && tokens.result.get().is_some() {
+                tokens.interim = Vec::new();
             }
         }
-        let kinds = self
-            .tokens
-            .as_ref()
-            .and_then(|(_, _, result)| result.get())
-            .map_or(&[][..], Vec::as_slice);
+        let kinds = self.tokens.as_ref().map_or(&[][..], CellTokens::kinds);
         let text = if focused {
             app.ime.field_preedit.as_str()
         } else {
@@ -244,7 +270,8 @@ impl FieldPaint {
         } else {
             None
         };
-        let style: AreaStyle<'_> = (layout.font, "", token_colour);
+        let modal = app.vim_field_carets(input.instance);
+        let style: AreaStyle<'_> = (layout.font, "", token_colour, modal.as_ref());
         if !composing {
             return draw_area_field(app, frame, area, field, &layout.wrap, focused, style);
         }
@@ -314,11 +341,66 @@ impl FieldPaint {
     }
 }
 
-fn height(wrap: &AreaWrap<crate::field::Rows>, code: bool) -> f32 {
+/// 在页面 `doc` 的代码框 `input` 中绘制诊断的波浪线，`area` 为文字的显示区域。标为未使用或弃用、
+/// 级别低于警告的诊断不绘制。
+pub(super) fn draw_problems(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (doc, input): (DocumentId, &PageField),
+    area: Rect,
+) {
+    let view = &input.field.view;
+    for (range, diagnostic) in app.code_box_problems(doc, input) {
+        let tags = diagnostic.tags;
+        let severe = !matches!(
+            diagnostic.severity,
+            Some(winc_lsp::Severity::Information | winc_lsp::Severity::Hint)
+        );
+        if !severe && (tags.unnecessary || tags.deprecated) {
+            continue;
+        }
+        let color = severity_color(&app.palette, diagnostic.severity);
+        for (row, a, b) in view.row_spans(range) {
+            let (a, b) = (view.origin + a, view.origin + b.max(a + CURLY_STEP));
+            let top = view.top + row as f32 * view.line_height;
+            let y = underline_rect(a, b, top, view.line_height).y;
+            draw_curly_underline(frame, (a, b), y, color, area);
+        }
+    }
+}
+
+impl CellTokens {
+    /// 当前可用的逐字节词法类别。
+    fn kinds(&self) -> &[TokenKind] {
+        self.result.get().unwrap_or(&self.interim)
+    }
+}
+
+/// 把 `old` 的逐字节词法类别 `kinds` 移到 `new` 上：两端未变的文字保留类别，中间的文字沿用前一个
+/// 字节的类别。`kinds` 与 `old` 的长度不同时没有可用的类别。
+fn shifted(kinds: &[TokenKind], old: &str, new: &str) -> Vec<TokenKind> {
+    if kinds.len() != old.len() || new.is_empty() {
+        return Vec::new();
+    }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let head = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let room = a.len().min(b.len()) - head;
+    let tail = (a.iter().rev().zip(b.iter().rev()).take(room))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let fill = head.checked_sub(1).map_or(TokenKind::Text, |at| kinds[at]);
+    let mut moved = Vec::with_capacity(new.len());
+    moved.extend_from_slice(&kinds[..head]);
+    moved.resize(new.len() - tail, fill);
+    moved.extend_from_slice(&kinds[old.len() - tail..]);
+    moved
+}
+
+fn height(wrap: &AreaWrap<crate::field::Rows>, code: bool, min_rows: usize) -> f32 {
     let lines = if code {
         wrap.lines().min(MAX_LINES)
     } else {
-        wrap.lines().clamp(FIELD_LINES.0, FIELD_LINES.1)
+        wrap.lines().clamp(min_rows, FIELD_LINES.1)
     };
     lines as f32 * AREA_LINE + 2.0 * FIELD_PAD
 }

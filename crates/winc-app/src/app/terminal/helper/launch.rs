@@ -1,6 +1,9 @@
 //! 终端启动参数、路径换算与环境变量构造。
 
-use std::path::PathBuf;
+use std::hash::Hasher;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::channel::uses_connection;
 use super::host_env;
@@ -8,6 +11,9 @@ use crate::app::terminal::python::TermPython;
 
 /// 辅助进程的路径：环境变量 `WINC_PTY` 指定的，否则是和主程序放在一起的 `winc-pty`（Windows 上
 /// 是 `winc-pty.exe`；安装包中是 `Contents/MacOS/winc-pty`，开发时是 `target/debug/winc-pty`）。
+///
+/// 保持运行的终端使辅助进程在主程序退出后继续运行，这时安装目录中的文件不能使用的，返回缓存目录中的
+/// 副本，无法复制时仍使用原来的文件。
 #[allow(
     clippy::disallowed_methods,
     reason = "只访问本机：辅助进程与主程序在同一目录"
@@ -20,7 +26,85 @@ pub(super) fn helper_path() -> Option<PathBuf> {
     let path = exe
         .parent()?
         .join(format!("winc-pty{}", std::env::consts::EXE_SUFFIX));
-    path.exists().then_some(path)
+    if !path.exists() {
+        return None;
+    }
+    if needs_copy()
+        && let Some(cache) = winc_config::files::cache_dir()
+    {
+        match copy_helper(&path, &cache.join("terminal")) {
+            Ok(copy) => return Some(copy),
+            Err(error) => eprintln!("winc: 无法复制终端组件：{error}"),
+        }
+    }
+    Some(path)
+}
+
+/// 安装目录中的文件能否由主程序退出后仍在运行的进程使用：Windows 上运行中的程序不能替换，会使更新
+/// 失败，AppImage 的文件在主程序退出后不再可读。
+#[cfg(any(windows, target_os = "macos"))]
+fn needs_copy() -> bool {
+    cfg!(windows)
+}
+
+/// 同上。
+#[cfg(not(any(windows, target_os = "macos")))]
+fn needs_copy() -> bool {
+    crate::shell_command::current_appimage().is_some()
+}
+
+/// 把辅助进程 `program` 和同一目录中它要用的文件复制到 `base` 中以内容命名的目录，返回副本的路径。
+/// 已有副本时直接使用，新建副本后在后台删掉其他版本的、没有在运行的副本。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "只访问本机：安装目录和缓存目录都在本机"
+)]
+fn copy_helper(program: &Path, base: &Path) -> io::Result<PathBuf> {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    let (Some(from), Some(name)) = (program.parent(), program.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut files = vec![name];
+    files.extend(["conpty.dll", "OpenConsole.exe"].map(std::ffi::OsStr::new));
+    files.retain(|file| from.join(file).exists());
+    let hash = match HASH.get() {
+        Some(hash) => *hash,
+        None => {
+            let mut hasher = std::hash::DefaultHasher::new();
+            for file in &files {
+                hasher.write(&std::fs::read(from.join(file))?);
+            }
+            *HASH.get_or_init(|| hasher.finish())
+        }
+    };
+    let dir = base.join(format!("{hash:016x}"));
+    let complete = || files.iter().all(|file| dir.join(file).exists());
+    if !complete() {
+        // 先在临时目录中复制完再改名：另一个主程序不会使用不完整的副本。
+        let part = base.join(format!("{hash:016x}-{}", std::process::id()));
+        std::fs::create_dir_all(&part)?;
+        for file in &files {
+            std::fs::copy(from.join(file), part.join(file))?;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(error) = std::fs::rename(&part, &dir) {
+            let _ = std::fs::remove_dir_all(&part);
+            if !complete() {
+                return Err(error);
+            }
+        }
+        let (base, name, current) = (base.to_owned(), name.to_owned(), dir.clone());
+        std::thread::spawn(move || {
+            for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+                let old = entry.path();
+                // Windows 上运行中的程序不能删除，它的目录留到以后。
+                if old != current && std::fs::remove_file(old.join(&name)).is_ok() {
+                    let _ = std::fs::remove_dir_all(old);
+                }
+            }
+        });
+    }
+    Ok(dir.join(name))
 }
 
 /// 设置中的默认 shell 是否用于在目录 `dir` 新建的终端：目录在远端主机上，或在 Windows 上位于
@@ -73,7 +157,8 @@ fn on_another_host(root: Option<&std::path::Path>, path: &std::path::Path) -> bo
 }
 
 /// 把终端中的路径 `path` 转换为编辑器使用的路径：打开的目录 `root` 在远端主机上时，`/` 开头的
-/// 路径是那台主机上的路径；位于 WSL 发行版中时属于同一发行版。其余路径原样返回。
+/// 路径是那台主机上的路径，位于 WSL 发行版中时属于同一发行版。远端为 Windows 时还转换盘符路径
+/// 和反斜杠分隔符。其余路径原样返回。
 ///
 /// 已经是远端主机上的路径时原样返回：标签记下的目录、恢复的现场都是换算过的，Unix 上这种路径
 /// 同样以 `/` 开头，再换算一次会指向错误的位置。来自终端输出的路径经 [`reported_path`] 换算。
@@ -81,11 +166,23 @@ pub(in crate::app) fn terminal_path(root: &std::path::Path, path: PathBuf) -> Pa
     if winc_backend::is_remote(&path) {
         return path;
     }
-    let bytes = os_bytes(path.as_os_str());
-    match winc_backend::locate(root) {
-        Some(at) if bytes.first() == Some(&b'/') => winc_backend::virtual_path(&at.target, &bytes),
-        _ => path,
+    let Some(at) = winc_backend::locate(root) else {
+        return path;
+    };
+    if path.as_os_str().as_encoded_bytes().starts_with(b"/") {
+        return winc_backend::virtual_path(&at.target, &os_bytes(path.as_os_str()));
     }
+    if let Some(text) = path.to_str()
+        && (text.contains('\\') || text.as_bytes().get(1) == Some(&b':'))
+        && winc_backend::remote::host(&at.target)
+            .is_some_and(winc_backend::remote::Host::is_windows)
+    {
+        if let Some(wire) = winc_backend::host_path::from_windows_text(text) {
+            return winc_backend::virtual_path(&at.target, &wire);
+        }
+        return PathBuf::from(text.replace('\\', "/"));
+    }
+    path
 }
 
 /// shell 集成脚本放在哪里（配置目录下的 `shell`）；`terminal.shellIntegration` 关了时不注入。
@@ -133,6 +230,7 @@ pub(in crate::app::terminal) fn launch(
     cwd: Vec<u8>,
     windows: bool,
     integration: Integration,
+    git_editor: bool,
 ) -> Launch {
     if let Some(at) = winc_backend::locate(&bytes_path(&cwd)) {
         use winc_backend::remote::{Host, Shell};
@@ -152,7 +250,14 @@ pub(in crate::app::terminal) fn launch(
                 own.as_deref()
                     .and_then(crate::app::terminal::shells::program_path)
             });
-        return remote_launch(&at, integration, scripts.as_deref(), shell.as_deref(), host);
+        return remote_launch(
+            &at,
+            integration,
+            scripts.as_deref(),
+            shell.as_deref(),
+            host,
+            git_editor,
+        );
     }
     // Windows 上 `/` 开头的目录来自 WSL 中的 shell，不是 Windows 程序可用的工作目录。
     let cwd = if windows && cwd.first() == Some(&b'/') {
@@ -209,18 +314,25 @@ pub(super) fn remote_launch(
     scripts: Option<&str>,
     shell: Option<&str>,
     host: Option<winc_backend::remote::Host>,
+    git_editor: bool,
 ) -> Launch {
+    let remote_open = host.is_some_and(|host| !host.is_windows());
     // 集成脚本已写到那台主机上（`scripts` 有值）时由其中的启动脚本启动 shell（见
-    // `winc_pty::scripts`），否则直接启动登录 shell。`shell` 是那台主机上的路径，由调用方
-    // 确认过在那台主机上存在。
+    // `winc_pty::scripts`）；关闭集成但开启 `terminal.gitEditor` 时仍经它导出 `GIT_EDITOR`。
+    // `shell` 是那台主机上的路径，由调用方确认过在那台主机上存在。
     let start = match (integration, shell, scripts) {
         (Integration::On { prompt, python }, _, Some(dir)) => winc_pty::scripts::remote_command(
             prompt,
             python.remote_arg(),
             shell,
-            host.is_some_and(|host| !host.is_windows()),
+            remote_open,
+            true,
+            git_editor && remote_open,
             dir,
         ),
+        (Integration::Off, _, Some(dir)) if git_editor && remote_open => {
+            winc_pty::scripts::remote_command(false, "0", shell, true, false, true, dir)
+        }
         (_, Some(shell), _) => format!("exec {} -l", winc_pty::scripts::single_quoted(shell)),
         (_, None, _) if !at.target.is_ssh() => {
             r#"exec "${SHELL:-$(command -v bash || echo /bin/sh)}""#.to_owned()
@@ -260,8 +372,7 @@ pub(super) fn windows_launch(
 
     let words = match command {
         Some(command) => crate::app::terminal::shells::command_words(command),
-        None if login == Shell::Cmd => vec!["cmd.exe".to_owned()],
-        None => vec!["powershell.exe".to_owned(), "-NoLogo".to_owned()],
+        None => vec!["cmd.exe".to_owned()],
     };
     let dir = winc_backend::host_path::windows_text(&at.path).map(|dir| dir.replace('/', "\\"));
     let line = if login == Shell::Cmd {
@@ -279,15 +390,21 @@ pub(super) fn windows_launch(
             None => run,
         }
     } else {
-        let quote = |word: &str| format!("'{}'", word.replace('\'', "''"));
-        let run = words
-            .iter()
-            .map(|word| quote(word))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let env = host_env::powershell_env(&at.target, &[]);
+        let quote = |word: &str| format!("'{}'", super::super::run::powershell_single(word));
+        let run = match command {
+            Some(_) => (words.iter())
+                .map(|word| quote(word))
+                .collect::<Vec<_>>()
+                .join(" "),
+            // 取登录 shell 自身的程序：它可能是 Windows PowerShell，也可能是 PowerShell。
+            None => "(Get-Process -Id $PID).Path -NoLogo".to_owned(),
+        };
+        let env = host_env::powershell_env(&at.target, &[], true);
         match dir {
-            Some(dir) => format!("{env}Set-Location -LiteralPath {}; & {run}", quote(&dir)),
+            Some(dir) => format!(
+                "{env}Set-Location -ErrorAction Stop -LiteralPath {}; & {run}",
+                quote(&dir)
+            ),
             None => format!("{env}& {run}"),
         }
     };
@@ -583,8 +700,10 @@ fn read_registry_env_string(
     if status != ERROR_SUCCESS {
         return None;
     }
-    let len = (bytes as usize / 2).saturating_sub(1);
-    Some(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
+    // 注册表中的值可以带有多个结尾的 NUL，`bytes` 把它们都计入。
+    let text = &buf[..(bytes as usize / 2).min(buf.len())];
+    let len = text.iter().position(|&unit| unit == 0);
+    Some(String::from_utf16_lossy(&text[..len.unwrap_or(text.len())]))
 }
 
 /// 运行配置可能在登录环境就绪前就已排队，向辅助进程发送时才补上套接字。
@@ -592,6 +711,28 @@ pub(super) fn apply_agent(env: &mut Vec<(Vec<u8>, Vec<u8>)>) {
     if let Some(socket) = winc_backend::remote::agent_socket() {
         env.retain(|(k, _)| k != b"SSH_AUTH_SOCK");
         env.push((b"SSH_AUTH_SOCK".to_vec(), os_bytes(&socket)));
+    }
+}
+
+/// `host` 是本机的容器时，从登录 shell 的环境 `vars` 补上启动 `docker` 所需的变量：查找程序的
+/// `PATH`，以及以 `DOCKER_` 开头的设置。
+///
+/// Windows 上终端的环境已是系统当前记录的环境，不需要补。
+pub(super) fn apply_docker(
+    env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    host: Option<&winc_backend::Target>,
+    vars: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+) {
+    let container = host.and_then(winc_backend::Target::container);
+    if cfg!(windows) || !matches!(container, Some((_, None))) {
+        return;
+    }
+    for (key, value) in vars.into_iter().flatten() {
+        let key = os_bytes(key);
+        if key == b"PATH" || key.starts_with(b"DOCKER_") {
+            env.retain(|(k, _)| *k != key);
+            env.push((key, os_bytes(value)));
+        }
     }
 }
 
@@ -650,5 +791,46 @@ mod tests {
             merged,
             r"C:\Custom\bin;C:\Windows\System32\;C:\Program Files\Git\cmd;C:\Users\me\.cargo\bin"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_docker_only_updates_local_container_env() {
+        use std::ffi::OsString;
+
+        let vars = vec![
+            (
+                OsString::from("PATH"),
+                OsString::from("/Users/me/.kiri/bin:/usr/bin"),
+            ),
+            (OsString::from("DOCKER_CONTEXT"), OsString::from("kiri")),
+            (OsString::from("OTHER"), OsString::from("ignored")),
+        ];
+        let local = winc_backend::Target::docker("my-dev", None).unwrap();
+        let ssh = winc_backend::Target::new("devbox").unwrap();
+        let remote = winc_backend::Target::docker("my-dev", Some(&ssh)).unwrap();
+
+        let base = || {
+            vec![
+                (b"PATH".to_vec(), b"/usr/bin".to_vec()),
+                (b"DOCKER_CONTEXT".to_vec(), b"default".to_vec()),
+            ]
+        };
+
+        let mut env = base();
+        super::apply_docker(&mut env, Some(&local), Some(&vars));
+        assert_eq!(
+            env,
+            vec![
+                (b"PATH".to_vec(), b"/Users/me/.kiri/bin:/usr/bin".to_vec()),
+                (b"DOCKER_CONTEXT".to_vec(), b"kiri".to_vec()),
+            ]
+        );
+
+        for other in [None, Some(&ssh), Some(&remote)] {
+            let mut env = base();
+            super::apply_docker(&mut env, other, Some(&vars));
+            assert_eq!(env, base());
+        }
     }
 }

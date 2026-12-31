@@ -128,7 +128,8 @@ fn parses_output_object_and_when_platforms() {
     assert_eq!(
         tools[1].output,
         CommandOutput::NewDocument {
-            language: Some("markdown".to_owned())
+            language: Some("markdown".to_owned()),
+            split: None,
         }
     );
 }

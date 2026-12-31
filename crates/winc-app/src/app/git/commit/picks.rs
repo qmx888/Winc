@@ -3,14 +3,13 @@
 //! 已跟踪的文件默认勾上，取消勾选的文件、差异中取消勾选的各处改动和各行记在这里。暂存区视图
 //! （[`CommitState::staging`]）不使用这些记录，各项的状态直接取自暂存区。
 
-use std::sync::PoisonError;
-
 use winc_core::diff::{LineSet, Pick};
 use winc_editor::diff_view::LEFT;
 use winc_editor::format::Cancel;
 use winc_editor::git::{Change, CommitOptions};
 
 use super::*;
+use crate::app::git::diffs::strip_bom;
 
 mod checks;
 pub(crate) use checks::Checks;
@@ -42,7 +41,7 @@ impl FileSkips {
 #[derive(Debug, Default)]
 struct PickedCommit {
     /// 整个提交的文件，连同改名文件原来的路径。
-    whole: Vec<PathBuf>,
+    whole: StagePaths,
     /// 只提交一部分改动的文件。
     partial: Vec<PartialFile>,
     /// 其中未跟踪的文件：提交失败时移出暂存区，恢复为未跟踪。
@@ -62,10 +61,7 @@ impl PickedCommit {
             self.already_staged = true;
             return;
         }
-        self.whole.push(entry.path.clone());
-        // 改名的文件，原来的路径一并提交，否则提交里同时留着新旧两个文件；改名已经暂存时原来的
-        // 路径已移出暂存区，不再暂存。
-        self.whole.extend(entry.unstaged_from().cloned());
+        self.whole.push(entry);
     }
 
     /// 记录一个只提交一部分改动的文件。改名还没有暂存时，原来的路径一并提交。
@@ -74,7 +70,7 @@ impl PickedCommit {
             path: entry.path.clone(),
             skipped: skipped.clone(),
         });
-        self.whole.extend(entry.unstaged_from().cloned());
+        self.whole.deleted.extend(entry.unstaged_from().cloned());
     }
 
     /// 是否没有任何要提交的勾上文件。
@@ -161,7 +157,7 @@ impl App {
     pub(in crate::app) fn unmarked_confirmed(&mut self, agreed: Option<Vec<PathBuf>>) {
         self.git.commit.unmarked_asking = false;
         let Some(agreed) = agreed else {
-            self.git.commit.drop_push_intent();
+            self.git.commit.cancel_commit_attempt();
             return;
         };
         self.git.commit.unmarked_agreed.extend(agreed);
@@ -172,43 +168,26 @@ impl App {
     ///
     /// 提交按磁盘上的内容：勾上的文件在编辑器中未保存的修改先保存。没写提交信息、一个都没勾时在
     /// 状态栏说明，不提交。
-    pub(super) fn git_commit_picked(&mut self) {
-        let message = self.git.commit.commit_message();
+    pub(super) fn git_commit_picked(&mut self, message: String, rebasing: bool) {
         let Some(status) = self.git.status.as_ref() else {
             return;
         };
-        let rebasing = status.operation == Some(Operation::Rebase);
-        if self.git.commit.message_unwritten() && !rebasing {
-            self.flash(t!("git-commit-message-required"));
-            self.set_focus(Focus::CommitMessage);
-            return;
-        }
         let checked: Vec<PathBuf> = (self.git.commit.picked_entries(status))
             .map(|e| e.path.clone())
             .collect();
-        let unsaved: Vec<PathBuf> = (self.git.commit.picked_entries(status))
+        let mut unsaved: Vec<PathBuf> = (self.git.commit.picked_entries(status))
             .filter(|e| commits_disk_content(e))
             .map(|e| e.path.clone())
             .collect();
-        // 修改上次提交、合并或变基暂停时只动当前仓库。
-        let alone = self.git.commit.amend || status.operation.is_some();
+        self.each_other_commit_repository(|_, status| {
+            let entries = status
+                .entries
+                .iter()
+                .filter(|e| self.other_entry_committed(e) && commits_disk_content(e));
+            unsaved.extend(entries.map(|e| e.path.clone()));
+        });
         if !self.save_dirty_documents(&unsaved) {
             return;
-        }
-        if !alone {
-            let taken = |status: &Status| -> Vec<PathBuf> {
-                (status.entries.iter())
-                    .filter(|e| self.other_checked(&e.path) && !e.conflicted())
-                    .filter(|e| commits_disk_content(e))
-                    .map(|e| e.path.clone())
-                    .collect()
-            };
-            let others: Vec<PathBuf> = (self.other_plans().iter())
-                .flat_map(|(root, ..)| self.status_in(root, taken).unwrap_or_default())
-                .collect();
-            if !self.save_dirty_documents(&others) {
-                return;
-            }
         }
         let Some(status) = self.git.status.as_ref() else {
             return;
@@ -246,14 +225,14 @@ impl App {
             .flat_map(|e| std::iter::once(e.path.clone()).chain(e.from.clone()))
             .collect();
         let amend = state.amend;
-        let others = if alone {
-            Vec::new()
-        } else {
-            self.other_plans()
-        };
-        let own = !plan.is_empty();
-        if !own && others.is_empty() && !amend && !rebasing {
+        let others = self.other_plans();
+        let own = !plan.is_empty() || amend || rebasing;
+        let merging = status.operation.is_some();
+        if !own && others.is_empty() {
             self.flash(t!("git-commit-nothing-checked"));
+            return;
+        }
+        if self.commit_targets_changed(own, others.iter().map(|(root, ..)| root.as_path())) {
             return;
         }
         // 变基停下来时：勾上的文件标记为已解决，继续变基（git 用原来的提交信息）。
@@ -262,97 +241,36 @@ impl App {
             let conflicted = plan.conflicted;
             self.git_operate(t!("git-op-continue-rebase").to_owned(), move |git, root| {
                 refuse_unresolved(root, &conflicted)?;
-                if !paths.is_empty() {
-                    git.stage(root, &paths)?;
-                }
+                paths.stage(git, root)?;
                 git.continue_operation(root, Operation::Rebase)
             });
             return;
         }
-        let merging = status.operation.is_some();
-        let committed: Vec<PathBuf> = others.iter().map(|(root, ..)| root.clone()).collect();
-        self.git.commit.others_left = self.others_left(&committed);
-        self.git.commit.committed_with = committed;
         // 只提交一部分改动的文件仍有更改，留在原来的变更列表中。
         let partial: HashSet<&PathBuf> = plan.partial.iter().map(|file| &file.path).collect();
         self.git.commit.committed_paths = (checked.into_iter())
             .filter(|path| !partial.contains(path))
             .collect();
         self.git.commit.committed_partial = partial.into_iter().cloned().collect();
-        let state = &self.git.commit;
-        let options = CommitOptions {
-            amend,
-            sign_off: self.commit_signs_off(),
-            no_verify: state.no_verify,
-        };
-        let sender = state.results.0.clone();
         let indent_heuristic = self.editor.diff_indent_heuristic;
-        self.git.commit.busy = true;
-        self.git.commit.unmarked_agreed.clear();
-        let pushes = self.git.commit.push_after;
-        self.run_git_job(move |git, root| {
-            // 先提交当前仓库，再依次提交其他仓库勾上的文件；其中一个失败就停下，已经提交的保留。
-            let work = |git: &Git| {
-                let mut done = super::actions::CommittedIn::default();
-                if own || amend {
-                    let oid = write_picked(
-                        git,
-                        root,
-                        (&message, options),
-                        &plan,
-                        merging,
-                        indent_heuristic,
-                    )?;
-                    done.add(root, oid);
-                }
-                for (other, plan, sign_off) in &others {
-                    let options = CommitOptions {
-                        amend: false,
-                        sign_off: *sign_off,
-                        ..options
-                    };
-                    let oid = write_picked(
-                        git,
-                        other,
-                        (&message, options),
-                        plan,
-                        false,
-                        indent_heuristic,
-                    );
-                    done.add(other, oid.map_err(|error| done.failed(other, &error))?);
-                }
-                Ok(done.first.unwrap_or_default())
-            };
-            let result = git.and_then(work);
-            let root = root.to_path_buf();
-            let _ = sender.send(Outcome::Committed(result, message, root, pushes));
-        });
+        self.submit_commits(
+            message,
+            own.then_some(plan),
+            others,
+            move |git, root, args, plan| {
+                write_picked(git, root, args, plan, merging, indent_heuristic)
+            },
+        );
     }
-}
 
-impl App {
-    /// 其他仓库中勾上的文件各自的提交内容：仓库的根目录、要写入暂存区的内容、是否附加签署行。
-    ///
-    /// 换仓库时带过来的、只勾了一部分改动的文件只提交勾上的改动；有合并、变基等操作进行中的
-    /// 仓库不在这里提交。
-    fn other_plans(&self) -> Vec<(PathBuf, PickedCommit, bool)> {
-        if self.other_checked_count() == 0 {
-            return Vec::new();
-        }
-        let root = self.git.root.as_deref();
-        let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
+    /// 其他仓库各自的勾选计划，保留切换仓库前的部分勾选。
+    fn other_plans(&self) -> Vec<(PathBuf, PickedCommit)> {
         let mut plans = Vec::new();
-        for repo in &self.git.repositories {
-            let Some(status) = summaries.get(repo).filter(|_| Some(repo.as_path()) != root) else {
-                continue;
-            };
-            if status.operation.is_some() {
-                continue;
-            }
+        self.each_other_commit_repository(|repo, status| {
             let mut plan = PickedCommit::default();
             let skipped = &self.git.commit.other_skipped;
             for entry in &status.entries {
-                let checked = self.other_checked(&entry.path) && !entry.conflicted();
+                let checked = self.other_entry_committed(entry);
                 let partial = skipped.get(&entry.path).filter(|s| !s.is_empty());
                 if let Some(partial) = partial.filter(|_| checked) {
                     plan.push_partial(entry, partial);
@@ -367,10 +285,9 @@ impl App {
                 }
             }
             if !plan.is_empty() {
-                let sign_off = self.state.sign_off_repos.contains(repo);
-                plans.push((repo.clone(), plan, sign_off));
+                plans.push((repo.to_path_buf(), plan));
             }
-        }
+        });
         plans
     }
 }
@@ -431,9 +348,7 @@ fn write_picked(
     if !merging && !plan.dropped.is_empty() {
         git.unstage(root, &plan.dropped)?;
     }
-    if !plan.whole.is_empty() {
-        git.stage(root, &plan.whole)?;
-    }
+    plan.whole.stage(git, root)?;
     if !partial.is_empty() {
         git.stage_contents(root, partial)?;
     }
@@ -491,7 +406,8 @@ pub(super) fn refuse_link(path: &Path, name: &str) -> Result<(), String> {
 }
 
 /// 读出 `file` 在 `HEAD` 中的版本和磁盘上的内容，交给 `build` 按各段改动的提交方式（由勾掉的
-/// 记录得出）组成新内容，不是 UTF-8 文本时返回 `not_utf8` 按文件名给出的原因。
+/// 记录得出）组成新内容，不是 UTF-8 文本时返回 `not_utf8` 按文件名给出的原因。磁盘文件有
+/// BOM 时，两份文本都去掉 BOM 再比较（同差异视图中的文字），新内容再加上。
 fn rebuild_picked(
     git: &Git,
     root: &Path,
@@ -500,7 +416,7 @@ fn rebuild_picked(
     not_utf8: impl FnOnce(&str) -> String,
     build: impl FnOnce(&str, &str, &dyn Fn(u64, Range<usize>) -> Pick) -> String,
 ) -> Result<Vec<u8>, String> {
-    use winc_core::diff::{hunk_key, line_hunks_with, lines};
+    use winc_core::diff::{keyed_hunks, lines};
     let path = &file.path;
     let name = winc_editor::display_name(path).into_owned();
     refuse_link(path, &name)?;
@@ -512,24 +428,25 @@ fn rebuild_picked(
         String::from_utf8(head.unwrap_or_default()),
         String::from_utf8(disk),
     );
-    let (Ok(head), Ok(disk)) = texts else {
+    let (Ok(mut head), Ok(mut disk)) = texts else {
         return Err(not_utf8(&name));
     };
+    let bom = strip_bom(&mut disk);
+    if bom {
+        strip_bom(&mut head);
+    }
     // 各处改动和取消勾选的记录一一对应（见 `assign`），内容相同的几处各按各的勾选处理。
     let (a, b) = (lines(&head), lines(&disk));
-    let all: Vec<(u64, Range<usize>)> = (line_hunks_with(&head, &disk, indent_heuristic)
-        .into_iter())
-    .map(|h| {
-        let key = hunk_key(a[h.old.clone()].iter().copied(), b[h.new].iter().copied());
-        (key, h.old)
-    })
-    .collect();
+    let all: Vec<_> = keyed_hunks(&a, &b, indent_heuristic)
+        .map(|(hunk, key)| (key, hunk.old))
+        .collect();
     let picks = picks(&file.skipped.changes, &all);
-    let pick = |key, old| {
-        (all.iter().position(|(k, o)| *k == key && *o == old))
-            .map_or(Pick::Apply, |h| picks[h].clone())
-    };
-    Ok(build(&head, &disk, &pick).into_bytes())
+    let pick = |key, old| exact_hunk(&all, key, &old).map_or(Pick::Apply, |h| picks[h].clone());
+    let mut text = build(&head, &disk, &pick);
+    if bom {
+        text.insert(0, '\u{feff}');
+    }
+    Ok(text.into_bytes())
 }
 
 impl CommitState {
@@ -793,6 +710,13 @@ impl Skip {
     }
 }
 
+/// 返回 `all`（按位置排列）中键和行区间与 `key`、`old` 都相同的改动的下标，没有时返回 `None`。
+fn exact_hunk(all: &[(u64, Range<usize>)], key: u64, old: &Range<usize>) -> Option<usize> {
+    let h = all.partition_point(|(_, range)| range.start < old.start);
+    let (k, range) = all.get(h)?;
+    (*k == key && range == old).then_some(h)
+}
+
 /// 把勾掉的记录 `skips` 对应到现在的各段改动 `all`（键、在 `HEAD` 中的行区间）上，返回每段改动对应
 /// 的记录，下标同 `all`；一条记录最多对应一段改动。
 ///
@@ -800,16 +724,33 @@ impl Skip {
 /// 显示为勾掉。因此依次按三种条件对应，每次只用还没对应上的记录：键和位置都相同；键相同、位置最近；
 /// 内容变了、位置重叠（见 [`Skip::overlaps`]）。
 pub(super) fn assign<'a>(skips: &'a [Skip], all: &[(u64, Range<usize>)]) -> Vec<Option<&'a Skip>> {
+    // 勾选后各段改动的位置和内容未变时，按原顺序一次匹配完。
+    let mut remaining = skips.iter().peekable();
+    let mut found: Vec<_> = all
+        .iter()
+        .map(|(key, old)| remaining.next_if(|s| s.key == *key && s.old == *old))
+        .collect();
+    let mut skips = Vec::new();
+    for skip in remaining {
+        if let Some(h) = exact_hunk(all, skip.key, &skip.old)
+            && found[h].is_none()
+        {
+            found[h] = Some(skip);
+        } else {
+            skips.push(skip);
+        }
+    }
+    if skips.is_empty() {
+        return found;
+    }
     let mut taken = vec![false; skips.len()];
-    let mut found: Vec<Option<usize>> = vec![None; all.len()];
-    for round in 0..3 {
+    for round in 1..3 {
         for (h, (key, old)) in all.iter().enumerate() {
             if found[h].is_some() {
                 continue;
             }
             let mut free = (0..skips.len()).filter(|&i| !taken[i]);
             let pick = match round {
-                0 => free.find(|&i| skips[i].key == *key && skips[i].old == *old),
                 1 => free
                     .filter(|&i| skips[i].key == *key)
                     .min_by_key(|&i| skips[i].old.start.abs_diff(old.start)),
@@ -817,11 +758,11 @@ pub(super) fn assign<'a>(skips: &'a [Skip], all: &[(u64, Range<usize>)]) -> Vec<
             };
             if let Some(i) = pick {
                 taken[i] = true;
-                found[h] = Some(i);
+                found[h] = Some(skips[i]);
             }
         }
     }
-    found.into_iter().map(|i| i.map(|i| &skips[i])).collect()
+    found
 }
 
 /// 按勾掉的记录 `skips` 返回各段改动 `all` 的提交方式，下标同 `all`（见 [`assign`]）。

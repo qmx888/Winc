@@ -18,7 +18,7 @@ use winc_lsp::{
     ServerRequestId, ShowDocument, TsserverRequest, WorkspaceEdit,
 };
 
-use super::{LOG_LINES, ServerKey, track_progress, vue};
+use super::{LOG_LINES, ServerKey, companion, track_progress};
 use crate::app::UserEvent;
 
 /// 窗口在 [`Hub`] 中的标识：应用层分配的窗口编号，测试中单独创建的窗口为 `None`。
@@ -30,16 +30,26 @@ pub(crate) const IDLE_SHUTDOWN_AFTER: Duration = Duration::from_secs(5 * 60);
 /// 启动服务器进程所需的环境，重新启动时沿用。
 #[derive(Clone)]
 pub(super) struct Launch {
+    /// 启动时可用的服务器表。
+    pub(super) servers: Arc<winc_config::plugin::Servers>,
     /// 解析命令所用的登录环境。
     pub(super) shell: winc_editor::shell::Shell,
     /// 进程有事件待取时用于唤醒事件循环；测试中没有事件循环，为 `None`。
     pub(super) proxy: Option<crate::winc::WindowProxy>,
+    /// 插件为此服务器声明的默认初始化选项。
+    pub(super) initialization: Option<winc_config::Json>,
     /// 服务器查询的设置的 JSON 原文（见 [`winc_lsp::Setup::settings`]）。
     pub(super) settings: Option<String>,
     /// 启动时提供项目选项的工作区目录，即使该目录未配置此服务器也记录。
     pub(super) project_scope: Option<PathBuf>,
     /// 初始化握手的最长等待时间；为 `None` 时使用默认 15 秒。
     pub(super) initialize_timeout: Option<Duration>,
+}
+
+/// 服务器尚未应答的请求。命令可能通过 applyEdit 反向请求修改文档。
+struct Asker {
+    owner: Owner,
+    executes: bool,
 }
 
 /// 一个服务器进程及各窗口共用的会话状态。
@@ -72,12 +82,15 @@ pub(super) struct Server {
     /// 打开的同一文件不关联，直至该窗口关闭此文档。
     owners: HashMap<String, (Owner, DocumentId)>,
     /// 尚未应答的请求及发起请求的窗口。
-    askers: HashMap<RequestId, Owner>,
+    askers: HashMap<RequestId, Asker>,
     /// 最近发起可能引起服务器编辑请求（执行命令、代码操作、重命名）的窗口。
     editor: Option<Owner>,
+    /// 保存命令的请求编号及窗口内的任务编号。applyEdit 不指明来源，命令结束后也要拒绝
+    /// 迟到的编辑，直到下次显式执行命令。
+    save_command: Option<(RequestId, u64)>,
     /// 已交给窗口、尚未回应的编辑请求：按编号保存协议标识和处理它的窗口。
     edits: HashMap<u64, (ServerRequestId, Owner)>,
-    /// 代 Vue 服务器执行、尚未应答的 tsserver 命令：按请求标识保存发出命令的 Vue 服务器和原请求。
+    /// 代其他服务器执行、尚未应答的 tsserver 命令：按请求标识保存发出命令的服务器和原请求。
     bridged: HashMap<RequestId, (ServerKey, TsserverRequest)>,
     /// 所有窗口都没有关联文档且没有待处理请求或编辑后开始空闲的时刻。
     idle_since: Option<Instant>,
@@ -116,6 +129,8 @@ pub(super) enum Delivery {
         wake: u64,
         /// 中心分配的编号，回应时交给 [`Hub::reply_edit`]。
         ticket: u64,
+        /// 保存命令只允许修改发起保存的文档。
+        save_token: Option<u64>,
         /// 已解码的编辑。
         edit: WorkspaceEdit,
     },
@@ -156,7 +171,7 @@ pub(crate) struct Hub {
     inbox: HashMap<Owner, Vec<Delivery>>,
     /// 当前窗口，服务器的编辑请求没有明确的发起窗口时交给它。
     focused: Owner,
-    /// 等待 TypeScript 服务器就绪的 tsserver 命令：（目标服务器，发出命令的 Vue 服务器，原请求）。
+    /// 等待目标服务器就绪的 tsserver 命令：（目标服务器，发出命令的服务器，原请求）。
     queued: Vec<(ServerKey, ServerKey, TsserverRequest)>,
     /// 后台缓存诊断发生变化的递增版本，供文件树按版本惰性重算诊断标记。
     diagnostics_revision: u64,
@@ -184,6 +199,26 @@ impl Server {
     /// 是否仍在运行，或将在关停后重启。
     pub(super) fn live_or_restarting(&self) -> bool {
         self.client.is_some() && (!self.stopping || self.restart.is_some())
+    }
+
+    fn executing(&self) -> bool {
+        self.askers.values().any(|a| a.executes)
+    }
+
+    fn is_save_command(&self, id: RequestId) -> bool {
+        self.save_command.is_some_and(|(request, _)| request == id)
+    }
+
+    /// applyEdit 不带命令编号。保存命令不能与任何其他命令重叠。
+    fn accepts_command(&self, save: bool) -> bool {
+        self.live()
+            && if save {
+                !self.executing()
+            } else {
+                !self
+                    .save_command
+                    .is_some_and(|(id, _)| self.askers.contains_key(&id))
+            }
     }
 
     /// 是否有打开的关联文档，或尚未完成的请求、编辑和桥接调用。
@@ -296,6 +331,7 @@ impl Hub {
             server.live()
                 && other.same_command(key)
                 && other.project == key.project
+                && other.python == key.python
                 && (key.project.is_none() || other.root == key.root)
                 && path.starts_with(&other.root)
         });
@@ -357,6 +393,7 @@ impl Hub {
             owners: HashMap::new(),
             askers: HashMap::new(),
             editor: None,
+            save_command: None,
             edits: HashMap::new(),
             bridged: HashMap::new(),
             idle_since: None,
@@ -413,10 +450,18 @@ impl Hub {
         }
     }
 
-    /// 更新服务器重启时使用的设置（不立即发送通知；用于重启前重新探测环境）。
-    pub(super) fn set_launch_settings(&mut self, key: &ServerKey, settings: Option<String>) {
+    /// 更新服务器重启时使用的设置、初始化选项与服务器表（不立即发送通知；用于重启前重新探测环境）。
+    pub(super) fn set_launch_config(
+        &mut self,
+        key: &ServerKey,
+        settings: Option<String>,
+        initialization: Option<winc_config::Json>,
+        servers: Arc<winc_config::plugin::Servers>,
+    ) {
         if let Some(server) = self.servers.get_mut(key) {
             server.launch.settings = settings;
+            server.launch.initialization = initialization;
+            server.launch.servers = servers;
         }
     }
 
@@ -538,12 +583,12 @@ impl Hub {
     }
 
     /// 服务器 `key` 是否仍在被使用：有打开的关联文档、待处理请求/编辑/桥接，或同目录下有非空闲
-    /// 的 Vue 等辅助服务器依赖它。
+    /// 的服务器依赖它。
     fn server_busy(&self, key: &ServerKey, server: &Server) -> bool {
         if server.has_activity() || self.queued.iter().any(|(to, ..)| to == key) {
             return true;
         }
-        vue::hosts_plugin(key)
+        companion::hosts_plugin(key)
             && self.servers.iter().any(|(other, other_server)| {
                 other.as_ref() != key
                     && other.root == key.root
@@ -591,7 +636,7 @@ impl Hub {
             }
         }
         let mine: Vec<_> = (server.askers.iter())
-            .filter(|(_, asker)| **asker == owner)
+            .filter(|(_, asker)| asker.owner == owner)
             .map(|(&id, _)| id)
             .collect();
         let opened: Vec<_> = (server.owners.iter())
@@ -734,19 +779,52 @@ impl Hub {
         revision: u64,
         request: Request,
     ) -> Option<RequestId> {
+        self.request_with_save(key, owner, uri, revision, request, None)
+    }
+
+    /// 在应用组合操作的直接编辑前检查一次，实际发送时仍按同一规则判断。
+    pub(in crate::app) fn accepts_command(&self, key: &ServerKey, save: bool) -> bool {
+        self.get(key)
+            .is_some_and(|server| server.accepts_command(save))
+    }
+
+    /// 保存命令绑定到具体请求。协议没有提供 applyEdit 的来源编号，因此保存命令与其他命令互斥。
+    pub(super) fn request_with_save(
+        &mut self,
+        key: &ServerKey,
+        owner: Owner,
+        uri: String,
+        revision: u64,
+        request: Request,
+        save_token: Option<u64>,
+    ) -> Option<RequestId> {
         let server = self.servers.get_mut(key).filter(|s| !s.stopping)?;
-        let edits = matches!(
+        let executes = match &request {
+            Request::Interactive(InteractiveRequest::Execute(_)) => true,
+            Request::Raw { method, .. } => method == "workspace/executeCommand",
+            _ => false,
+        };
+        let may_edit = matches!(
             &request,
             Request::Raw { .. }
                 | Request::Interactive(
-                    InteractiveRequest::Execute(_)
-                        | InteractiveRequest::Actions { .. }
+                    InteractiveRequest::Actions { .. }
                         | InteractiveRequest::ResolveAction(_)
                         | InteractiveRequest::Rename { .. }
                 )
         );
+        if save_token.is_some() && !executes
+            || executes && !server.accepts_command(save_token.is_some())
+        {
+            self.append_log(
+                key,
+                "workspace/executeCommand: skipped conflicting command during save".into(),
+            );
+            return None;
+        }
         let timeout = match &request {
             Request::Raw { .. }
+            | Request::References { .. }
             | Request::Interactive(
                 InteractiveRequest::Format(_)
                 | InteractiveRequest::Actions { only: Some(_), .. }
@@ -754,14 +832,20 @@ impl Hub {
                 | InteractiveRequest::Execute(_)
                 | InteractiveRequest::Rename { .. }
                 | InteractiveRequest::Diagnostics(_)
+                | InteractiveRequest::PrepareCallHierarchy(_)
+                | InteractiveRequest::Calls { .. }
                 | InteractiveRequest::WorkspaceSymbols(_),
             ) => super::features::WORKSPACE_REQUEST_TIMEOUT,
             _ => super::features::REQUEST_TIMEOUT,
         };
         let client = server.client.as_mut()?;
         let id = client.request(uri, revision, request, timeout)?;
-        server.askers.insert(id, owner);
-        if edits {
+        server.askers.insert(id, Asker { owner, executes });
+        if executes {
+            server.save_command = save_token.map(|token| (id, token));
+        }
+        // 查询操作的窗口不能接管其他窗口尚在执行的命令。
+        if executes || (may_edit && !server.executing()) {
             server.editor = Some(owner);
         }
         Some(id)
@@ -774,14 +858,20 @@ impl Hub {
         }
     }
 
-    /// 取消请求，之后到达的应答不再交给窗口。
+    /// 取消请求。保存命令须等服务器确认结束后才能解除互斥。
     pub(super) fn cancel(&mut self, key: &ServerKey, id: RequestId) {
-        if let Some(server) = self.servers.get_mut(key) {
-            server.askers.remove(&id);
-            if let Some(client) = &server.client {
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        if let Some(client) = &server.client {
+            if !server.is_save_command(id) {
                 client.cancel(id);
+            } else if client.cancel_with_response(id) {
+                // 任务已移除，迟到的编辑会被拒绝，但请求归属要保留至收到应答或进程超时。
+                return;
             }
         }
+        server.askers.remove(&id);
     }
 
     /// 窗口 `owner` 是否有尚未处理的事件。
@@ -825,17 +915,35 @@ impl Hub {
     /// 服务器的编辑请求交给最近发起执行命令、代码操作或重命名的窗口，其次是当前窗口。
     /// 其余事件交给使用该服务器的全部窗口。
     pub(crate) fn drain(&mut self, wake: Option<u64>) {
-        let keys: Vec<_> = (self.servers.iter())
-            .filter(|(_, s)| s.client.is_some() && wake.is_none_or(|wake| wake == s.wake))
-            .map(|(key, _)| key.clone())
+        let batches: Vec<_> = (self.servers.iter())
+            .filter(|(_, s)| wake.is_none_or(|wake| wake == s.wake))
+            .filter_map(|(key, server)| {
+                let events = server.client.as_ref()?.drain();
+                (!events.is_empty()).then(|| (key.clone(), events))
+            })
             .collect();
-        for key in keys {
-            self.drain_one(&key);
+        for (key, events) in batches {
+            self.dispatch(&key, events);
         }
     }
 
-    /// 取出 `key` 的协议事件并分发。
-    fn drain_one(&mut self, key: &ServerKey) {
+    /// 模拟客户端的命令超时，避免测试等待完整的传输时限。
+    #[cfg(all(test, unix))]
+    pub(in crate::app) fn expire_save_command(&mut self, key: &ServerKey) {
+        let (id, _) = self.servers[key].save_command.unwrap();
+        self.dispatch(
+            key,
+            vec![Event::Response {
+                id,
+                uri: String::new(),
+                revision: 0,
+                result: Err(RequestError::Timeout),
+            }],
+        );
+    }
+
+    /// 按客户端交付的顺序分发同一进程的协议事件。
+    fn dispatch(&mut self, key: &ServerKey, events: Vec<Event>) {
         let Some(server) = self.servers.get_mut(key) else {
             return;
         };
@@ -849,10 +957,11 @@ impl Hub {
         let mut inlay_refresh = false;
         let mut diagnostic_refresh = false;
         let mut stopped = false;
+        let mut restart_after_timeout = None;
         let mut ready = false;
         let mut asked = Vec::new();
         let mut answered = Vec::new();
-        for event in client.drain() {
+        for event in events {
             match event {
                 Event::Ready(caps) => {
                     server.caps = Some(Rc::new(caps));
@@ -898,7 +1007,7 @@ impl Hub {
                     if !server.stopping || error.is_some() {
                         let (kind, code) = client.termination();
                         server.error = Some(super::failure::detail(
-                            key,
+                            (key, &server.launch.servers),
                             kind,
                             error.as_deref(),
                             code,
@@ -953,9 +1062,15 @@ impl Hub {
                     revision,
                     result,
                 } => {
-                    if let Some(owner) = server.askers.remove(&id)
-                        && server.users.contains(&owner)
-                    {
+                    let Some(Asker { owner, .. }) = server.askers.remove(&id) else {
+                        continue;
+                    };
+                    // 本地合成的超时不代表旧命令已经停止。若继续复用此进程，
+                    // 下一次普通命令将无法区分迟到的 applyEdit 和自己的编辑。
+                    if matches!(result, Err(RequestError::Timeout)) && server.is_save_command(id) {
+                        restart_after_timeout = server.users.first().copied();
+                    }
+                    if server.users.contains(&owner) {
                         let wake = server.wake;
                         let key = key.clone();
                         let response = Delivery::Response {
@@ -971,15 +1086,31 @@ impl Hub {
                 }
                 Event::ApplyEdit { id, edit } if !server.stopping => {
                     let users = &server.users;
-                    let owner = (server.editor.filter(|o| users.contains(o)))
-                        .or_else(|| users.contains(&self.focused).then_some(self.focused))
-                        .or_else(|| users.first().copied());
+                    let owner = match server.save_command {
+                        Some((request, _)) => server
+                            .askers
+                            .get(&request)
+                            .map(|asker| asker.owner)
+                            .filter(|o| users.contains(o)),
+                        None => (server.editor.filter(|o| users.contains(o)))
+                            .or_else(|| users.contains(&self.focused).then_some(self.focused))
+                            .or_else(|| users.first().copied()),
+                    };
                     match owner {
                         Some(owner) => {
                             self.last_edit += 1;
                             let (wake, ticket) = (server.wake, self.last_edit);
                             server.edits.insert(ticket, (id, owner));
-                            mail.push((owner, Delivery::ApplyEdit { wake, ticket, edit }));
+                            let save_token = server.save_command.map(|(_, token)| token);
+                            mail.push((
+                                owner,
+                                Delivery::ApplyEdit {
+                                    wake,
+                                    ticket,
+                                    save_token,
+                                    edit,
+                                },
+                            ));
                         }
                         None => client.reply_edit(id, Err(t!("lsp-edit-failed").to_owned())),
                     }
@@ -1034,6 +1165,12 @@ impl Hub {
         }
         if stopped {
             self.exited(key);
+        } else if let Some(owner) = restart_after_timeout {
+            self.append_log(
+                key,
+                "workspace/executeCommand: restarting server after a save command timed out".into(),
+            );
+            self.stop(key, owner, true);
         }
         if diagnostics_changed {
             self.bump_diagnostics();
@@ -1054,6 +1191,7 @@ impl Hub {
         server.owners.clear();
         server.askers.clear();
         server.editor = None;
+        server.save_command = None;
         server.edits.clear();
         server.idle_since = None;
         let bridged: Vec<_> = server.bridged.drain().map(|(_, bridged)| bridged).collect();
@@ -1088,12 +1226,14 @@ impl Hub {
 }
 
 impl Hub {
-    /// 把 Vue 服务器 `from` 的 tsserver 命令交给同一根目录下加载了 Vue 插件的 TypeScript 服务器；
-    /// 该服务器正在启动时排队等待，未运行时立即以空结果回复：Vue 服务器等到回复才继续处理。
+    /// 把服务器 `from` 的 tsserver 命令交给同一根目录下与它配合的服务器。该服务器正在启动时排队
+    /// 等待，未运行时立即以空结果回复：`from` 等到回复才继续处理。
     fn bridge(&mut self, from: &ServerKey, request: TsserverRequest) {
         let target = self
             .servers()
-            .find(|(key, server)| key.root == from.root && vue::hosts_plugin(key) && server.live())
+            .find(|(key, server)| {
+                key.root == from.root && companion::hosts_plugin(key) && server.live()
+            })
             .map(|(key, server)| (key.clone(), server.caps.is_some()));
         match target {
             Some((to, true)) => self.send_bridged(&to, from.clone(), request),
@@ -1102,7 +1242,7 @@ impl Hub {
         }
     }
 
-    /// 向 TypeScript 服务器 `to` 发出 `from` 的 tsserver 命令；无法发出时以空结果回复。
+    /// 向服务器 `to` 发出 `from` 的 tsserver 命令，无法发出时以空结果回复。
     fn send_bridged(&mut self, to: &ServerKey, from: ServerKey, request: TsserverRequest) {
         let call = Request::Interactive(InteractiveRequest::Tsserver(request.clone()));
         let timeout = super::features::WORKSPACE_REQUEST_TIMEOUT;
@@ -1122,14 +1262,14 @@ impl Hub {
         }
     }
 
-    /// 以 `body` 回复 Vue 服务器 `from` 的 tsserver 命令；该服务器已退出时不做操作。
+    /// 以 `body` 回复服务器 `from` 的 tsserver 命令，该服务器已退出时不做操作。
     fn answer(&self, from: &ServerKey, request: &TsserverRequest, body: Option<&str>) {
         if let Some(client) = self.servers.get(from).and_then(|s| s.client.as_ref()) {
             client.tsserver_response(request, body);
         }
     }
 
-    /// TypeScript 服务器 `to` 不再运行：等待它就绪的命令以空结果回复。
+    /// 服务器 `to` 不再运行：等待它就绪的命令以空结果回复。
     fn unqueue(&mut self, to: &ServerKey) {
         let queued = self
             .queued
@@ -1139,12 +1279,22 @@ impl Hub {
             self.answer(&from, &request, None);
         }
     }
+
+    /// 往服务器 `key` 的日志追加一条客户端诊断记录（受 [`LOG_LINES`] 上限约束）。
+    pub(in crate::app::lsp) fn append_log(&mut self, key: &ServerKey, message: String) {
+        if let Some(server) = self.servers.get_mut(key) {
+            if server.log.len() == LOG_LINES {
+                server.log.remove(0);
+            }
+            server.log.push(message);
+        }
+    }
 }
 
 /// 在后台启动 `key` 的进程，事件到达时以 `wake` 唤醒事件循环。
 ///
-/// 服务器运行在根目录所在的主机上（见 [`winc_editor::shell::LspPlace`]），只在本机时由客户端
-/// 监视文件并告知服务器本进程号。
+/// 服务器运行在根目录所在的主机上（见 [`winc_editor::shell::LspPlace`]），只在本机时告知
+/// 服务器本进程号。文件由客户端监视，远端的文件在它所在的主机上监视。
 fn spawn(key: &ServerKey, wake: u64, launch: &Launch) -> Result<Client, String> {
     let proxy = launch.proxy.clone();
     let shell = launch.shell.clone();
@@ -1157,9 +1307,9 @@ fn spawn(key: &ServerKey, wake: u64, launch: &Launch) -> Result<Client, String> 
     let setup = winc_lsp::Setup {
         root: root.clone(),
         uri,
-        options: key.initialization_options(),
+        options: key.initialization_options(launch.initialization.clone()),
         settings: launch.settings.clone(),
-        watch: place.watches(),
+        remote: place.remote_files(),
         process_id: (place == winc_editor::shell::LspPlace::Local).then(std::process::id),
         initialize_timeout: launch.initialize_timeout,
     };

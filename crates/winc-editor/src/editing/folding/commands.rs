@@ -215,8 +215,11 @@ impl Document {
         }
         let ranges = self.fold_ranges(tab_width);
         let found = |&(start, end): &(usize, usize)| {
-            (ranges.iter())
-                .filter(|range| range.start == start && range.end.abs_diff(end) <= 1)
+            let first = ranges.partition_point(|range| range.start < start);
+            ranges[first..]
+                .iter()
+                .take_while(|range| range.start == start)
+                .filter(|range| range.end.abs_diff(end) <= 1)
                 .min_by_key(|range| range.end.abs_diff(end))
         };
         let folds: Vec<Fold> = (saved.iter().filter_map(found))
@@ -235,6 +238,17 @@ impl Document {
     pub fn reveal(&mut self, pos: usize) -> bool {
         let line = self.text.line_of(pos.min(self.text.end_pos()));
         self.folds.remove(|f| f.start < line && line <= f.end)
+    }
+
+    /// 选区恰好覆盖到折叠块末尾时，光标按可见的首行行尾显示，保留实际选区供复制和撤销。
+    pub fn folded_selection_caret(&self, selection: Selection) -> Option<usize> {
+        if selection.is_empty() || self.folds.is_empty() || self.folds.is_filtered() {
+            return None;
+        }
+        let (first, last) = self.folds.hidden_span(self.text.line_of(selection.to()))?;
+        let header = self.text.line_end(first - 1);
+        (selection.from() <= header && selection.to() == self.text.line_end(last))
+            .then_some(selection.head.min(header))
     }
 
     /// 折叠的块里含有光标或选区的一端时，把这一端移到块开头那一行的行尾，对每个选区都如此。
@@ -311,6 +325,8 @@ impl Document {
         let last = self.text.line_count() - 1;
         let inlays = Some(&self.inlays);
         (self.folds).edit_wrap(&self.text, (first, first, last), (&self.whole, inlays));
+        self.parked
+            .edit_wraps(&self.text, (first, first, last), (&self.whole, inlays));
         self.refresh_folds();
     }
 
@@ -326,7 +342,7 @@ impl Document {
     /// `searched` 是已搜索到的行号（从 0 起），其后尚未搜索的行仍然显示。按匹配行直接构造
     /// 隐藏区间（`O(|shown|)`），大文件同样可用；非文本文档（图片等）不能筛选，返回 `false`。
     pub fn filter_lines(&mut self, shown: Option<&[usize]>, searched: usize) -> bool {
-        if !self.shows_text() {
+        if !self.shows_text() && (shown.is_some() || !self.folds.is_filtered()) {
             return false;
         }
         let line_count = self.text.line_count();

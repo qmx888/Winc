@@ -745,8 +745,10 @@ fn tool_dialog_fields(tool: &ExternalTool) -> Vec<PluginInputField> {
             t!("settings-tools-field-stdin"),
             match tool.stdin {
                 winc_config::plugin::CommandStdin::None => "none",
-                winc_config::plugin::CommandStdin::Selection => "selection",
-                winc_config::plugin::CommandStdin::Document => "document",
+                winc_config::plugin::CommandStdin::Selection
+                | winc_config::plugin::CommandStdin::SelectionJson => "selection",
+                winc_config::plugin::CommandStdin::Document
+                | winc_config::plugin::CommandStdin::CodeBlockJson => "document",
             },
             &["none", "selection", "document"],
             vec![

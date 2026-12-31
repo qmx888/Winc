@@ -19,8 +19,6 @@ pub use split::{
 };
 pub use split::{InstalledDetailTab, MarketDetailTab, PluginSplit, PluginTab};
 
-/// 搜索结果中插件设置项的缩进。
-pub const PLUGIN_SETTING_INDENT: f32 = 12.0;
 /// 插件多选设置中一列勾选框的宽度。
 const PLUGIN_CHECKS_W: f32 = 200.0;
 /// 插件多选设置中每个勾选框所占的高度。
@@ -109,6 +107,10 @@ pub struct PluginValueRow {
     pub description: String,
     /// 多选设置的选项数，其他类型为 0。
     pub checks: usize,
+    /// 是否同时列在语言服务器页中。
+    pub lsp: bool,
+    /// 当前设置值是否满足显示条件。
+    pub visible: bool,
 }
 
 /// 单个插件在当前项目中记住的运行时输入展示数据。
@@ -165,6 +167,8 @@ pub struct PluginPageRow {
     pub problems: Vec<String>,
     /// 开关或配置较上次保存是否已变动。
     pub changed: bool,
+    /// 当前项目是否使用单独的设置。
+    pub own: bool,
     /// 插件的开关是否开启。
     pub on: bool,
     /// 从 Git 安装的插件是否有可用更新。
@@ -234,9 +238,19 @@ impl Listed {
     }
 
     fn plugin_global_section(&self, plugin: usize) -> Option<Section> {
-        self.plugin_values
-            .get(plugin)
-            .filter(|values| !values.is_empty())?;
+        let visible = self
+            .plugin_values
+            .get(plugin)?
+            .iter()
+            .any(|row| row.visible);
+        if !visible
+            && !self
+                .plugin_details_page
+                .get(plugin)
+                .is_some_and(|row| row.changed)
+        {
+            return None;
+        }
         let mut items = Vec::new();
         if self
             .plugin_details_page
@@ -245,10 +259,19 @@ impl Listed {
         {
             items.push(Setting::PluginResetAll(plugin));
         }
-        items.push(Setting::PluginGlobalScope);
+        let own = (self.plugin_details_page.get(plugin)).is_some_and(|row| row.own);
+        if self.plugin_project.is_some() {
+            items.push(Setting::PluginOwnSettings(plugin));
+        }
+        if !own {
+            items.push(Setting::PluginGlobalScope);
+        }
         items.extend(self.plugin_value_rows(plugin));
         Some(Section {
-            title: Some(t!("settings-plugin-global")),
+            title: Some(match own {
+                true => t!("settings-plugin-own-title"),
+                false => t!("settings-plugin-global"),
+            }),
             items,
         })
     }
@@ -518,7 +541,7 @@ impl Listed {
 
     /// 返回插件配置项对应的展示行。
     pub fn plugin_value(&self, setting: Setting) -> Option<&PluginValueRow> {
-        let Setting::PluginValue(plugin, index, _) = setting else {
+        let Setting::PluginValue(plugin, index, ..) = setting else {
             return None;
         };
         self.plugin_values.get(plugin)?.get(index)
@@ -562,6 +585,23 @@ impl Listed {
         rows
     }
 
+    /// 返回语言服务器页中各插件的设置，每个插件一组，标题为插件名称。
+    pub(super) fn plugin_lsp_sections(&self) -> impl Iterator<Item = Section> {
+        let names = self.plugin_details_page.iter().map(|page| &page.name);
+        (self.plugin_values.iter().zip(names).enumerate()).filter_map(|(plugin, (rows, name))| {
+            let items: Vec<_> = (rows.iter().enumerate())
+                .filter(|(_, row)| row.lsp && row.visible)
+                .map(|(index, row)| {
+                    Setting::PluginValue(plugin, index, row.kind, SettingsPage::LanguageServices)
+                })
+                .collect();
+            (!items.is_empty()).then(|| Section {
+                title: Some(kept(name)),
+                items,
+            })
+        })
+    }
+
     /// 迭代插件声明的全部配置项行。
     pub fn plugin_value_rows(&self, plugin: usize) -> impl Iterator<Item = Setting> {
         self.plugin_values
@@ -569,7 +609,10 @@ impl Listed {
             .into_iter()
             .flatten()
             .enumerate()
-            .map(move |(index, row)| Setting::PluginValue(plugin, index, row.kind))
+            .filter(|(_, row)| row.visible)
+            .map(move |(index, row)| {
+                Setting::PluginValue(plugin, index, row.kind, SettingsPage::Plugins)
+            })
     }
 
     pub(super) fn search_plugins(&self, whole: bool, named: impl Fn(&str) -> bool) -> Vec<Setting> {
@@ -603,7 +646,7 @@ impl Listed {
         }
         for setting in [Setting::PluginCheckUpdates, Setting::GithubToken] {
             let described = setting.description().is_some_and(|text| named(&text));
-            if whole || named(setting.label()) || described {
+            if whole || named(setting.label()) || setting.key().is_some_and(&named) || described {
                 rows.push(setting);
             }
         }
@@ -622,13 +665,15 @@ impl Listed {
             ..row
         };
         let control = control_rect(setting, base, editing);
+        let mut text_height = |text: &str| {
+            let (_, room) = setting_text_column(setting, row, control, searching);
+            let mut measure = |line: &str| measure(line, SettingsText::Description);
+            described_height(setting, text, room, &mut measure)
+        };
         match setting {
             Setting::FormatOnSave => {
                 let text = self.format_on_save_note.as_deref().filter(|_| described)?;
-                let room = description_room(row, control);
-                let mut measure = |line: &str| measure(line, SettingsText::Description);
-                let lines = description_lines(setting, text, room, &mut measure).len();
-                Some(SETTINGS_ROW_TALL + lines.saturating_sub(1) as f32 * SETTINGS_DESC_LINE)
+                Some(text_height(text))
             }
             Setting::Plugin(index) => {
                 let text = self.plugin_details.get(index).map_or("", String::as_str);
@@ -692,20 +737,11 @@ impl Listed {
                     0 => 0.0,
                     count => count as f32 * PLUGIN_CHECK_H + PLUGIN_CHECKS_TOP * 2.0,
                 };
-                let text = &value.description;
-                if text.is_empty() {
-                    return Some(SETTINGS_ROW.max(checks));
-                }
-                let indent = if searching {
-                    PLUGIN_SETTING_INDENT
+                let text_h = if value.description.is_empty() {
+                    SETTINGS_ROW
                 } else {
-                    0.0
+                    text_height(&value.description)
                 };
-                let room = (description_room(row, control) - indent).max(0.0);
-                let lines =
-                    crate::wrap_text(text, room, |line| measure(line, SettingsText::Description));
-                let text_h =
-                    SETTINGS_ROW_TALL + lines.len().saturating_sub(1) as f32 * SETTINGS_DESC_LINE;
                 Some(text_h.max(checks))
             }
             Setting::PluginRememberedEmpty(_) | Setting::PluginRememberedValue(..) => {
@@ -747,7 +783,7 @@ pub fn plugin_detail_lines(row: Rect, text: &str, measure: impl FnMut(&str) -> f
 }
 
 impl Setting {
-    /// 是否为放在组标题右侧的文字按钮。
+    /// 是否为放在组标题右侧的按钮。
     pub fn heading_action(self) -> bool {
         matches!(
             self,
@@ -775,6 +811,21 @@ pub(super) fn take_heading_action(
     let room = line.w / 2.0;
     let mut rows: Vec<SettingRow> = (taken.into_iter().rev())
         .map(|setting| {
+            if matches!(setting, Setting::PluginResetAll(_)) {
+                let side = BUTTON_SMALL.min(line.w).min(line.h);
+                let row = Rect::new(
+                    line.right() - side,
+                    line.y + (line.h - side) / 2.0,
+                    side,
+                    side,
+                );
+                line.w -= side;
+                return SettingRow {
+                    setting,
+                    row,
+                    control: row,
+                };
+            }
             let w = if setting == Setting::CommunityRefresh {
                 SETTINGS_TITLE.min(line.w)
             } else {

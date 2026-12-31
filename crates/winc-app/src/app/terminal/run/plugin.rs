@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use winc_config::plugin::{ContextVariable, Platform, Reference, relative_path, substitute};
+use winc_config::plugin::{
+    CommandStdin, ContextVariable, Platform, Reference, relative_path, substitute,
+};
 use winc_core::Lines;
 use winc_editor::shell::Feed;
 
@@ -57,6 +59,16 @@ impl App {
     ) -> bool {
         let Some(command) = self.plugin_command(index).cloned() else {
             return false;
+        };
+        // 等待运行时输入或确认期间即使切换了标签，也只读取触发命令的文档。
+        let target = match (target, command.command.stdin) {
+            (PluginTarget::Active, CommandStdin::CodeBlockJson | CommandStdin::SelectionJson) => {
+                let Some(doc) = self.editor.active() else {
+                    return false;
+                };
+                PluginTarget::Tab(doc.id)
+            }
+            _ => target,
         };
         if !self.plugin_command_context_at(target).available(&command) {
             return false;
@@ -308,7 +320,9 @@ impl App {
         }
         let background = (!terminal).then(|| -> Result<_, &'static str> {
             Ok(BackgroundCommand {
-                input: command_input(command.command.stdin, at.io_document)?,
+                input: command_input(command.command.stdin, at.io_document, || {
+                    at.value(ContextVariable::FilePath)
+                })?,
                 destination: Destination::from_command(
                     &command.command.output,
                     (at.io_document, at.app.editor.active().map(|doc| doc.id)),
@@ -337,13 +351,9 @@ impl App {
             .transpose()
             .map_err(|message| Halt::Failed(message.to_owned()))?;
         let entry = RunEntry {
-            folder,
-            config,
-            detected: false,
-            install: None,
             plugin: Some(Box::new(command.clone())),
-            debug: false,
-            code: false,
+            latex_root: command.latex_root(at.file),
+            ..RunEntry::new(folder, config)
         };
         Ok((entry, background))
     }
@@ -411,7 +421,14 @@ impl App {
         let live = LiveOutput::new(command.mask.clone());
         let running = &mut self.plugin_runtime.command_runs.running;
         let title = &entry.config.name;
-        let (run, cancel) = running.start((plugin, id), title, terminal, live.clone());
+        self.preview.latex.plugin_run(&entry);
+        let (run, cancel) = running.start(
+            (plugin, id),
+            title,
+            terminal,
+            live.clone(),
+            entry.latex_root.clone(),
+        );
         command.started = StartedRun {
             run,
             plugin: plugin.to_owned(),
@@ -442,6 +459,13 @@ impl App {
             let _ = proxy.send_event(UserEvent::PluginCommandFinished(Box::new(done)));
         });
         true
+    }
+}
+
+impl crate::app::terminal::TerminalPanel {
+    /// 等着在终端中启动的运行配置。
+    pub(in crate::app) fn queued_runs(&self) -> impl Iterator<Item = &RunEntry> {
+        self.run_queue.iter().map(|start| &start.entry)
     }
 }
 
@@ -560,13 +584,13 @@ impl<'a> PluginCommandContext<'a> {
 
     /// 返回命令 `command` 在此处不能运行的第一个原因，可以运行时为 `None`。
     pub(in crate::app) fn unavailable(&self, command: &PluginCommand) -> Option<Need> {
-        use winc_config::plugin::{CommandOutput, CommandStdin};
+        use winc_config::plugin::CommandOutput;
         let selected = || {
             self.io_document
                 .is_some_and(|doc| !doc.selection.is_empty())
         };
         let document = || self.io_document.is_some();
-        let checks: [(Need, &dyn Fn() -> bool); 15] = [
+        let checks: [(Need, &dyn Fn() -> bool); 16] = [
             (Need::Git, &|| {
                 (command.git_variables.iter()).all(|&variable| self.value(variable).is_some())
             }),
@@ -580,7 +604,14 @@ impl<'a> PluginCommandContext<'a> {
                         }))
             }),
             (Need::Selection, &|| {
-                command.command.stdin != CommandStdin::Selection || selected()
+                !command.command.stdin.needs_selection() || selected()
+            }),
+            // 这里只检查文档类型，实际运行时才解析 Markdown。
+            (Need::Markdown, &|| {
+                command.command.stdin != CommandStdin::CodeBlockJson
+                    || self
+                        .io_document
+                        .is_some_and(|doc| doc.highlighter.language().id == "markdown")
             }),
             (Need::Document, &|| {
                 command.command.stdin != CommandStdin::Document || document()
@@ -746,6 +777,13 @@ impl<'a> PluginCommandContext<'a> {
                 PluginTarget::Git(git) => git.text(variable).map(str::to_owned),
                 _ => None,
             },
+            ContextVariable::PickerQuery
+            | ContextVariable::PickerValue
+            | ContextVariable::PickerLabel
+            | ContextVariable::PickerDetail => match self.target {
+                PluginTarget::Picked(item) => item.text(variable).map(str::to_owned),
+                _ => None,
+            },
         }
     }
 }
@@ -766,6 +804,7 @@ impl App {
                 doc.path.as_deref() == Some(path) || doc.opened_path.as_deref() == Some(path)
             }),
             PluginTarget::Folder(_) | PluginTarget::Multiple(_) | PluginTarget::Git(_) => None,
+            PluginTarget::Picked(item) => return self.plugin_io_document(item.document()),
         }?;
         (!doc.is_pending()).then_some(doc)
     }
@@ -806,6 +845,12 @@ impl App {
                 false,
             ),
             PluginTarget::Git(git) => (git.file(), false),
+            PluginTarget::Picked(item) => {
+                return PluginCommandContext {
+                    target,
+                    ..self.plugin_command_context_at(item.document())
+                };
+            }
         };
         // Git 菜单的命令以仓库所在的主机和目录为准。
         let place = match target {
@@ -957,7 +1002,7 @@ fn plugin_shell(folder: &Path, shell: Option<&str>) -> ShellKind {
         .as_deref()
         .filter(|_| default_shell_applies(&dir, cfg!(windows)));
     launch_kind(
-        &launch(shell, dir, cfg!(windows), Integration::Off),
+        &launch(shell, dir, cfg!(windows), Integration::Off, false),
         cfg!(windows),
     )
 }
@@ -1194,7 +1239,7 @@ pub(super) fn remote_run_launch(
             script.push_str(READ_SECRETS_POWERSHELL);
         }
         // 用户为这台主机设置的变量在前，命令自己的变量在后，同名时后者生效。
-        let host_env = host_env::powershell_env(&at.target, &[]);
+        let host_env = host_env::powershell_env(&at.target, &[], terminal);
         if !host_env.is_empty() {
             script.push_str(host_env.trim_end());
             script.push('\n');
@@ -1224,7 +1269,7 @@ pub(super) fn remote_run_launch(
         };
         let mut run = format!("{read}cd {} && exec env --", quoted(&dir, kind));
         // 用户为这台主机设置的变量在前，命令自己的变量在后，同名时后者生效。
-        run.push_str(&host_env::posix_env_words(&at.target, &[]));
+        run.push_str(&host_env::posix_env_words(&at.target, &[], terminal));
         for (key, value) in plain() {
             run.push(' ');
             run.push_str(&quoted(&format!("{key}={value}"), kind));

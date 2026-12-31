@@ -67,6 +67,9 @@ pub struct Markdown {
     pub len: usize,
     /// 原文是否包含链接引用定义（`[id]: url`）：存在时局部重解析回退全文解析。
     has_link_defs: bool,
+    /// 原文中与其他块相互影响的范围：脚注引用，以及 HTML 标签的对齐、样式或锚点延续到其他块时
+    /// 经过的各块。改动涉及这些范围时局部重解析回退全文解析。
+    linked: Vec<Range<usize>>,
     /// 文档中的链接引用定义（用于可编辑预览单段重排时解析引用式链接与图片）。
     pub link_defs: Option<std::sync::Arc<str>>,
     /// 文档是否包含 `[TOC]` / `[[TOC]]` 目录占位：存在时编辑标题回退全文解析。
@@ -262,6 +265,14 @@ pub struct Run {
     pub style: Style,
 }
 
+/// 写入样式段，相邻且样式相同的文字共用一段。
+fn push_run(runs: &mut Vec<Run>, end: usize, style: Style) {
+    match runs.last_mut() {
+        Some(last) if last.style == style => last.end = end,
+        _ => runs.push(Run { end, style }),
+    }
+}
+
 /// 行内样式。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Style {
@@ -286,9 +297,9 @@ impl Style {
     pub const CODE: u16 = 1 << 3;
     /// 脚注引用（上标的编号）。
     pub const NOTE: u16 = 1 << 4;
-    /// 上标（HTML 的 `<sup>`）。
+    /// 上标（`^文字^` 或 HTML 的 `<sup>`）。
     pub const SUP: u16 = 1 << 5;
-    /// 下标（HTML 的 `<sub>`）。
+    /// 下标（`~文字~` 或 HTML 的 `<sub>`）。
     pub const SUB: u16 = 1 << 6;
     /// 行内公式：这一段文字是 LaTeX 原文，排版时按 [`math::parse`] 排成公式。
     pub const MATH: u16 = 1 << 7;
@@ -302,6 +313,8 @@ impl Style {
     ///
     /// 可编辑的预览中，光标所在段落内光标接触到的元素显示其标记，以次要色排版（见 [`reveal`]）。
     pub const SYNTAX: u16 = 1 << 11;
+    /// 图中含首尾 `$$` 的公式标签。无法解析时按普通文字显示，保留标记。
+    pub const MATH_LABEL: u16 = 1 << 12;
 
     /// 是否带有标志 `flag`。
     pub fn has(self, flag: u16) -> bool {
@@ -369,9 +382,9 @@ impl Inline {
         self.map.char_source(at).map(|s| s + self.source)
     }
 
-    /// 是否没有可显示的内容（只有空白）。
+    /// 是否没有可显示的内容（只有空白，且不含行内代码）。
     pub fn is_blank(&self) -> bool {
-        self.text.trim().is_empty()
+        self.text.trim().is_empty() && !self.runs.iter().any(|run| run.style.has(Style::CODE))
     }
 
     fn push(&mut self, text: &str, style: Style) {
@@ -379,29 +392,31 @@ impl Inline {
             return;
         }
         self.text.push_str(text);
-        match self.runs.last_mut() {
-            Some(last) if last.style == style => last.end = self.text.len(),
-            _ => self.runs.push(Run {
-                end: self.text.len(),
-                style,
-            }),
-        }
+        push_run(&mut self.runs, self.text.len(), style);
     }
 
-    /// 去掉开头和末尾的空白（HTML 里常见，分段处的换行和缩进）。
+    /// 去掉开头和末尾的空白（HTML 里常见，分段处的换行和缩进），行内代码的首尾空白保留。
     fn trim(mut self) -> Inline {
-        let start = self.text.len() - self.text.trim_start().len();
-        let end = self.text.trim_end().len().max(start);
+        let mut code = self
+            .runs()
+            .filter(|(_, style)| style.has(Style::CODE))
+            .map(|(range, _)| range);
+        let first = code.next();
+        let last_end = code.last().or_else(|| first.clone()).map_or(0, |r| r.end);
+        let first_start = first.map_or(usize::MAX, |r| r.start);
+        let start = (self.text.len() - self.text.trim_start().len()).min(first_start);
+        let end = self.text.trim_end().len().max(last_end).max(start);
         if start == 0 && end == self.text.len() {
             return self;
         }
         let text = self.text[start..end].to_owned();
         self.map.replace(0..start, 0);
+        self.map.truncate(text.len());
         let runs = self
             .runs()
             .filter_map(|(range, style)| {
                 let (from, to) = (range.start.max(start), range.end.min(end));
-                (from < to).then_some(Run {
+                (from < to).then(|| Run {
                     end: to - start,
                     style,
                 })
@@ -420,7 +435,16 @@ pub fn parse(text: &str) -> Markdown {
 
 /// 解析 `text`，按 `options` 显示；只给出软换行的显示方式时也可以直接传 [`SoftBreaks`]。
 pub fn parse_with(text: &str, options: impl Into<Options>) -> Markdown {
-    budget::build(text, options.into(), usize::MAX)
+    parse_recording(text, options.into(), None)
+}
+
+/// 可编辑预览同时记录行内标记在原文中的范围，供光标接触时显示。
+fn parse_recording(
+    text: &str,
+    options: Options,
+    elements: Option<&mut Vec<Range<usize>>>,
+) -> Markdown {
+    budget::build(text, options, usize::MAX, elements)
         .unwrap_or_default()
         .finish(text)
 }
@@ -458,6 +482,8 @@ struct Builder<'s> {
     placed: usize,
     /// 原文。
     source: &'s str,
+    /// 仅在排版光标所在段落时收集行内元素的原文范围。
+    elements: Option<&'s mut Vec<Range<usize>>>,
     /// 当前事件在原文中的范围（`start..end`），以及在其中已经对照到哪里（见 [`locate`]）。
     start: usize,
     cursor: usize,
@@ -470,6 +496,9 @@ struct Builder<'s> {
     code_map: SourceMap,
     root: Vec<Block>,
     stack: Vec<Container>,
+    /// 还没结束的 Markdown 容器各自在 `stack` 中的层数（从 1 起），由外到内。其余是 HTML 标签
+    /// 打开的容器。
+    marked: Vec<usize>,
     inline: Option<(Leaf, Inline)>,
     /// 行内样式的栈：强调、链接等开始时压入，结束时弹出。
     styles: Vec<Style>,
@@ -494,6 +523,9 @@ struct Builder<'s> {
     sources: (Option<String>, Option<String>),
     /// 正在填的 HTML 表格单元格是 `<th>`（或者正在写 `<dt>`），压了一层粗体，结束时弹出。
     cell_style: bool,
+    /// 单元格里的标题开始时 `styles` 的层数和单元格文字的长度，标题或单元格结束时退回这一层样式，
+    /// 其间的文字成为单元格的锚点。
+    cell_heading: Option<(usize, usize)>,
     /// 正在收集的代码块是文件开头的 YAML front matter。
     front: bool,
     /// 当前顶层块在原文里的起点（字节偏移）。
@@ -511,6 +543,10 @@ struct Builder<'s> {
     /// 还没有落到段落或标题上的锚点（见 [`Inline::ids`]）：写在段落之外，或者所在的段落没有
     /// 文字，记到下一个段落或标题上。
     ids: Vec<String>,
+    /// 见 [`Markdown::linked`]。
+    linked: Vec<Range<usize>>,
+    /// 上一个块结束时是否有延续到其后的 HTML 状态（见 [`Builder::link_open_html`]）。
+    html_open: bool,
 }
 
 impl Builder<'_> {
@@ -731,7 +767,7 @@ impl Builder<'_> {
                 | Container::Footnote(_, blocks)
                 | Container::Details(_, _, blocks),
             ) => blocks.push(block),
-            // 列表和表格里直接只会有项和行，不会走到这里。
+            // 列表和表格里直接只会有项和行；HTML 单元格中需单独成块的图、列表和引用也放在顶层。
             Some(Container::List(..) | Container::Table(..)) | None => {
                 self.root.push(block);
                 self.ranges.push(self.start_at..self.end.max(self.start_at));
@@ -740,6 +776,7 @@ impl Builder<'_> {
     }
 
     fn finish_inline(&mut self) {
+        self.end_cell_heading();
         self.soft = false;
         for style in &mut self.styles {
             style.color = 0;
@@ -750,7 +787,7 @@ impl Builder<'_> {
         };
         emoji::shortcodes(&mut inline);
         autolink::autolink(&mut inline);
-        mark::apply(&mut inline, self.source);
+        mark::apply(&mut inline, self.source, self.elements.as_deref_mut());
         if leaf != Leaf::Cell && inline.align == Align::None {
             inline.align = self.aligns.last().copied().unwrap_or_default();
         }
@@ -758,7 +795,7 @@ impl Builder<'_> {
         if matches!(leaf, Leaf::Paragraph | Leaf::Loose | Leaf::Heading(_)) {
             let waiting = std::mem::take(&mut self.ids);
             inline.ids.splice(0..0, waiting);
-        } else {
+        } else if leaf != Leaf::Cell {
             self.ids.append(&mut inline.ids);
         }
         match leaf {
@@ -794,6 +831,67 @@ impl Builder<'_> {
         matches!(self.inline, Some((Leaf::Cell, _)))
     }
 
+    /// 单元格里另起一行：还没有文字时去掉开头的空白，已经在行首时不变。
+    fn cell_line(&mut self) {
+        self.soft = false;
+        let inline = self.inline();
+        if inline.is_blank() {
+            inline.text.clear();
+            inline.runs.clear();
+            inline.map = SourceMap::default();
+        } else if !inline.text.ends_with('\n') {
+            self.text("\n", 0);
+        }
+    }
+
+    /// 单元格里的标题开始：另起一行，加粗到标题结束。
+    fn start_cell_heading(&mut self) {
+        self.end_cell_heading();
+        self.cell_line();
+        self.cell_heading = Some((self.styles.len(), self.inline().text.len()));
+        self.push_style(Style::STRONG, None);
+    }
+
+    /// 单元格里的标题结束，其中没有写结束标签的样式一并结束，标题的锚点留在单元格上。
+    fn end_cell_heading(&mut self) {
+        if let Some((depth, start)) = self.cell_heading.take() {
+            self.styles.truncate(depth);
+            if let Some((Leaf::Cell, inline)) = &mut self.inline {
+                let title = inline.text.get(start..).unwrap_or_default();
+                inline.ids.push(slug(title.trim()));
+            }
+        }
+    }
+
+    /// 单元格里的代码块（`lang` 为 math 时是公式），单独占若干行。`map` 是代码与原文的对照。
+    fn cell_code(&mut self, lang: &str, code: &str, mut map: SourceMap) {
+        self.cell_line();
+        map.truncate(code.len());
+        let plain = self.style();
+        let with = |flag| Style {
+            flags: plain.flags | flag,
+            ..plain
+        };
+        let inline = self.inline();
+        let at = inline.text.len();
+        if lang.eq_ignore_ascii_case("math") {
+            inline.push(code, with(Style::MATH));
+        } else {
+            // 换行不带代码样式，每行代码各有左右留白，起点对齐。
+            for line in code.split_inclusive('\n') {
+                let text = line.trim_end_matches('\n');
+                inline.push(text, with(Style::CODE));
+                inline.push(&line[text.len()..], plain);
+            }
+        }
+        for a in map.0 {
+            inline
+                .map
+                .push(at + a.text as usize, a.source as usize, a.len as usize);
+        }
+        self.cell_line();
+    }
+
     fn start_leaf(&mut self, leaf: Leaf) {
         self.finish_inline();
         self.inline = Some((leaf, Inline::default()));
@@ -826,12 +924,30 @@ impl Builder<'_> {
         inline.push(IMAGE_MARK.encode_utf8(&mut [0; 4]), style);
     }
 
-    fn finish_blocks(&mut self, source: &str) -> usize {
-        self.finish_inline();
-        // 没关上的容器（不会出现，pulldown-cmark 总是成对给出）按顺序收下。
-        while !self.stack.is_empty() {
-            self.end_any();
+    /// 记下与其他块相互影响的原文范围，与上一个相接时合并。
+    fn link_range(&mut self, range: Range<usize>) {
+        match self.linked.last_mut() {
+            Some(last) if range.start <= last.end => {
+                *last = last.start.min(range.start)..last.end.max(range.end);
+            }
+            _ => self.linked.push(range),
         }
+    }
+
+    /// 原文 `range` 处理完、没有正在收集的行内文字时调用：HTML 标签的对齐、样式或锚点延续到其后，
+    /// 或者从之前延续到这里时，记下这段范围。
+    fn link_open_html(&mut self, range: Range<usize>) {
+        let open = self.aligns.last().is_some_and(|a| *a != Align::None)
+            || self.style() != Style::default()
+            || !self.ids.is_empty()
+            || self.sources != (None, None);
+        if std::mem::replace(&mut self.html_open, open) || open {
+            self.link_range(range);
+        }
+    }
+
+    fn finish_blocks(&mut self, source: &str) -> usize {
+        self.end_html(0);
         let main = self.root.len();
         if !self.footnotes.is_empty() {
             self.root.push(Block::Rule(None));
@@ -911,11 +1027,24 @@ impl Builder<'_> {
             leaves,
             len: source.len(),
             has_link_defs,
+            linked: self.linked,
             link_defs,
             has_toc,
             blank_lines: false,
             options: self.options,
         }
+    }
+
+    /// 结束第 `depth` 层之上没有写结束标签的 HTML 容器，内容按顺序收下。
+    fn end_html(&mut self, depth: usize) {
+        if !self.in_cell() {
+            self.finish_inline();
+        }
+        let in_html = std::mem::replace(&mut self.in_html, true);
+        while self.stack.len() > depth {
+            self.end_any();
+        }
+        self.in_html = in_html;
     }
 
     fn end_any(&mut self) {
@@ -924,7 +1053,10 @@ impl Builder<'_> {
             Some(Container::List(..)) => TagEnd::List(false),
             Some(Container::Item(..)) => TagEnd::Item,
             Some(Container::Footnote(..)) => TagEnd::FootnoteDefinition,
-            Some(Container::Table(..)) => TagEnd::Table,
+            Some(Container::Table(..)) => {
+                self.end_html_row();
+                TagEnd::Table
+            }
             Some(Container::Details(..)) => return self.end_details(),
             None => return,
         };
@@ -1074,6 +1206,7 @@ mod item;
 mod list;
 mod mark;
 mod parse_options;
+pub mod to_html;
 pub use budget::{parse_bounded_at, storage};
 mod shrink;
 mod source;
@@ -1092,6 +1225,7 @@ mod sections;
 pub use list::{ListItems, OrderedList, split_list_items};
 pub use parse_options::{Options, SoftBreaks};
 pub use sections::Section;
+pub use syntax::prose_ranges;
 pub mod reveal;
 #[cfg(test)]
 mod tests;

@@ -300,13 +300,14 @@ impl App {
         if self.outline_docked() {
             return;
         }
+        let open_editors = self.open_editors_min_height();
         let l = &mut self.layout;
         l.outline = Rect::default();
         let off = self.config.outline == Some(false);
         if off || self.panels.sidebar.view != SidebarView::Files || l.tree.h <= 0.0 {
             return;
         }
-        let room = (l.tree.h - OUTLINE_HEADER - OUTLINE_MIN).max(0.0);
+        let room = (l.tree.h - OUTLINE_HEADER - OUTLINE_MIN - open_editors).max(0.0);
         let o = &self.panels.outline;
         let target = if o.open {
             o.height.clamp(OUTLINE_MIN.min(room), room)
@@ -547,8 +548,11 @@ impl App {
         o.pending = None;
         o.anchor_tops.replace(None);
         o.kind = OutlineKind::Symbols;
-        let pdf = doc.unsupported == Some(winc_editor::Unsupported::Pdf);
-        if pdf {
+        let paged = doc
+            .unsupported
+            .as_ref()
+            .is_some_and(winc_editor::Unsupported::reads_as_pages);
+        if paged {
             let path = doc.path.clone();
             let outline = self.preview.pdf.outline_of(path.as_deref());
             let empty = match outline.as_deref() {
@@ -951,9 +955,18 @@ impl App {
     /// 下级，回车跳转，`Esc` 把焦点还给编辑区。
     pub(in crate::app) fn outline_key(&mut self, key: &Key) {
         let rows = self.outline_rows();
+        // 光标在第一个符号之前时没有高亮的行，移动选中项的键从第一行或最后一行开始。
         let Some(at) = self.outline_highlight(&rows) else {
-            if matches!(key, Key::Named(NamedKey::Escape)) {
-                self.set_focus(Focus::Editor);
+            let row = match key {
+                Key::Named(NamedKey::Escape) => return self.set_focus(Focus::Editor),
+                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home) => 0,
+                Key::Named(NamedKey::End) => rows.len().saturating_sub(1),
+                _ => return,
+            };
+            if let Some(&target) = rows.get(row) {
+                self.panels.outline.selected = Some(target);
+                self.scroll_outline_to(row);
+                self.request_redraw();
             }
             return;
         };

@@ -1,4 +1,5 @@
-//! 代码插件读取和修改文本文档的请求：`winc/getEditor` 与 `winc/applyEdit`。
+//! 代码插件读取和修改文本文档的请求：`winc/getEditor` 与 `winc/applyEdit`。设置选区的
+//! `winc/setSelection` 和 `winc/scrollEditor` 见 `selection` 模块。
 //!
 //! 读取和修改的文字以 [`PLUGIN_TEXT_LIMIT`] 为上限。
 
@@ -56,6 +57,8 @@ pub(super) enum Failure {
     ReadOnly(&'static str),
     /// 文档位于 `.git` 目录内。
     InGitFolder(String),
+    /// 插件没有获准所需的权限。
+    Denied,
     /// 没有可用的用户操作。
     NoInteraction,
     /// 代码片段修改的文档不是当前标签，或以大文件模式打开。
@@ -76,7 +79,7 @@ impl Failure {
             Self::TooLarge => DOCUMENT_TOO_LARGE,
             Self::Changed | Self::SnippetTarget => DOCUMENT_CHANGED,
             Self::ReadOnly(_) => READ_ONLY,
-            Self::InGitFolder(_) => host::DENIED,
+            Self::InGitFolder(_) | Self::Denied => host::DENIED,
             Self::NoInteraction => NO_INTERACTION,
             Self::PageDenied => host::DENIED,
             Self::Composing => -32011,
@@ -94,6 +97,7 @@ impl Failure {
             Self::InGitFolder(target) => {
                 t!("plugin-log-code-in-git-folder", target = target.as_str())
             }
+            Self::Denied => host::denied().1,
             Self::PageDenied => t!("plugin-page-navigation-denied").to_owned(),
             Self::Composing => t!("plugin-page-navigation-composing").to_owned(),
             Self::NoInteraction => t!("plugin-log-code-edit-no-interaction").to_owned(),
@@ -135,7 +139,7 @@ fn number(n: usize) -> Json {
 }
 
 /// 返回文本 `text` 中字符位置 `pos` 对应的 JSON 位置，行号和列号从 1 起。
-pub(super) fn point(text: &impl Lines, pos: usize) -> Json {
+pub(in crate::app::plugins) fn point(text: &impl Lines, pos: usize) -> Json {
     let line = text.line_of(pos);
     Json::object([
         ("line", number(line + 1)),
@@ -173,12 +177,7 @@ pub(super) fn snapshot_bytes(content: &Content, with_text: bool) -> Result<usize
 
 /// 共享编辑器版本，在写入线程展开全文，避免在窗口线程复制文字。
 pub(super) fn snapshot(content: &Content) -> Result<Content, Failure> {
-    Ok(match content {
-        Content::Rope(text) => Content::Rope(text.clone()),
-        Content::Large(text) => {
-            Content::Large(Box::new(text.try_clone().map_err(|_| Failure::Changed)?))
-        }
-    })
+    content.snapshot().ok_or(Failure::Changed)
 }
 
 pub(super) fn full_text(content: &Content) -> String {
@@ -231,7 +230,10 @@ impl App {
         // 语言请求的应答按请求方法核对工作区；参数有误时也要如此，因此同时按方法名判断。
         let editor_request = matches!(
             &request,
-            Ok(Request::GetEditor { .. } | Request::ApplyEdit(_))
+            Ok(Request::GetEditor { .. }
+                | Request::ApplyEdit(_)
+                | Request::SetSelection(_)
+                | Request::ScrollEditor(_))
         ) || matches!(method, "winc/lspRequest" | "winc/lspServers");
         let result = match request {
             Err(reason) => Err(Failure::Params(reason)),
@@ -266,10 +268,22 @@ impl App {
                 }
                 Err(failure) => Err(failure),
             },
-            Ok(Request::Navigate { page, tab, id, end }) => self
-                .navigate_page(plugin, &page, tab, id, end, received)
+            Ok(Request::Navigate {
+                page,
+                tab,
+                id,
+                end,
+                top,
+            }) => self
+                .navigate_page(plugin, &page, tab, id, (end, top), received)
                 .map(|()| Json::Null),
             Ok(Request::ApplyEdit(edit)) => self.code_apply_edit(plugin, &edit, received, receipt),
+            Ok(Request::SetSelection(request)) => {
+                self.code_set_selection(plugin, &request, receipt)
+            }
+            Ok(Request::ScrollEditor(request)) => {
+                self.code_scroll_editor(plugin, &request, receipt)
+            }
             Ok(Request::Host(request)) => {
                 return self.code_host(plugin, id, method, request, received, receipt);
             }
@@ -290,6 +304,17 @@ impl App {
             Ok(Request::Secret(key)) => return self.code_get_secret(plugin, id, key),
             Ok(Request::WatchFiles(patterns)) => {
                 let result = self.code_watch_files(plugin, patterns);
+                return self.code_answer(plugin, id, method, result);
+            }
+            Ok(Request::ShowPage { page, focus }) => {
+                let result = self.code_show_page(plugin, &page, focus, received);
+                return self.code_answer(plugin, id, method, result);
+            }
+            Ok(Request::PageSelection { page, tab }) => {
+                Ok(self.code_page_selection(plugin, &page, tab))
+            }
+            Ok(Request::CommitMessage(message)) => {
+                let result = self.code_commit_message(plugin, message, received);
                 return self.code_answer(plugin, id, method, result);
             }
             Ok(Request::Projects(watch)) => {

@@ -24,9 +24,15 @@ impl SourceMap {
     }
 }
 
-pub(super) fn build(text: &str, options: Options, limit: usize) -> Option<Builder<'_>> {
+pub(super) fn build<'s>(
+    text: &'s str,
+    options: Options,
+    limit: usize,
+    elements: Option<&'s mut Vec<Range<usize>>>,
+) -> Option<Builder<'s>> {
     let mut builder = Builder {
         source: text,
+        elements,
         options,
         ..Builder::default()
     };
@@ -55,13 +61,19 @@ pub(super) fn build(text: &str, options: Options, limit: usize) -> Option<Builde
         {
             builder.start_at = block_start;
         }
+        let is_start = matches!(event, Event::Start(_));
         let is_task_marker = matches!(event, Event::TaskListMarker(_));
         (builder.start, builder.cursor, builder.end) = (block_start, range.start, range.end);
         builder.event(event);
         if builder.placed > limit {
             return None;
         }
-        if builder.inline.is_some() && !is_task_marker {
+        if builder.inline.is_none() {
+            // 紧凑列表项开头的强调先于文字压入样式，不是 HTML 留下的。
+            if !is_start {
+                builder.link_open_html(range);
+            }
+        } else if !is_task_marker {
             let leaf = builder.leaf.get_or_insert(block_start..range.end);
             *leaf = leaf.start.min(block_start)..leaf.end.max(range.end);
         }
@@ -82,7 +94,7 @@ pub fn parse_bounded_at(
     if limit == 0 || bytes < size_of::<Block>() {
         return None;
     }
-    let mut builder = build(text, SoftBreaks::Joined.into(), limit)?;
+    let mut builder = build(text, SoftBreaks::Joined.into(), limit, None)?;
     let main = builder.finish_blocks(text);
     let mut blocks = builder.root;
     shrink::shrink(&mut blocks);

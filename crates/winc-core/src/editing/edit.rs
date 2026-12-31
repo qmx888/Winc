@@ -49,6 +49,11 @@ pub enum EditKind {
     /// 连续删除（退格、向后删除，无选区）：删除的文字首尾相接、不跨行时可以和上一次合并成一个
     /// 撤销单元。
     Deleting,
+    /// 复制整行，重做时按同一方向复制行内的折叠块。
+    CopyLines {
+        /// 副本是否放在原行下方。
+        down: bool,
+    },
     /// 其他编辑，各自是独立的撤销单元。
     Other,
     /// 整体换成了另一份文本：事务不记录修改的文字，撤销、重做时由调用方换回自己保存的文本（见
@@ -63,6 +68,8 @@ pub struct Transaction {
     pub changes: Vec<Change>,
     /// 操作前的选区。
     pub before: Selection,
+    /// 撤销时是否保留零宽选区。文本对象内部为空时，端点相同的选区不代表普通光标。
+    keep_empty_before: bool,
     /// 操作后的选区。
     pub after: Selection,
     /// 多光标编辑时，操作前主选区以外的其余选区（按位置排序）；单光标时为空。
@@ -90,6 +97,7 @@ impl Transaction {
             changes,
             before,
             after,
+            keep_empty_before: false,
             extra_before: Vec::new(),
             extra_after: Vec::new(),
             kind,
@@ -109,7 +117,7 @@ impl Transaction {
     }
 
     /// 是整体替换（[`EditKind::Replaced`]）时返回版本号。
-    fn replaced_version(&self) -> Option<u64> {
+    pub fn replaced_version(&self) -> Option<u64> {
         (self.kind == EditKind::Replaced).then_some(self.version)
     }
 
@@ -185,8 +193,26 @@ struct BracketState {
     depth: i32,
     /// 所在字符串的引号，不在字符串内时为 `None`。
     quote: Option<char>,
-    /// 前一个字符是否为字符串内的反斜杠。
+    /// 前一个字符是否为反斜杠。
     escaped: bool,
+    /// 是否在注释内。
+    comment: bool,
+}
+
+impl BracketState {
+    /// 状态所在的位置是否在注释或字符串内，`rest` 是同一行余下的内容。右引号不在这一行时不算
+    /// 字符串：单独的引号可能是字符常量或正则表达式的一部分。
+    fn literal(self, rest: RopeSlice<'_>) -> bool {
+        let mut escaped = self.escaped;
+        let closes = |quote| {
+            rest.chars().any(|c| {
+                let plain = !std::mem::take(&mut escaped);
+                escaped = plain && c == '\\';
+                plain && c == quote
+            })
+        };
+        self.comment || self.quote.is_some_and(closes)
+    }
 }
 
 impl BracketRun {
@@ -356,6 +382,7 @@ pub fn delete_forward(text: &impl Lines, selection: Selection, word: bool) -> Op
 /// 新行沿用当前行的缩进。光标之前最近的非空白字符属于 `indent_after`、这一行含未闭合的括号
 /// （例如 `foo(a,`），或开启 `tag_indent` 时以开始标签结尾，则多缩进一级。结束标签、自闭合
 /// 标签、注释、声明和空元素不算。光标前后最近的非空白字符是一对括号时，右括号移到再下一行。
+/// 注释中光标之前的字符和字符串中的字符是普通文字，不按上述规则处理。
 pub fn newline(text: &impl Lines, selection: Selection, options: &EditOptions<'_>) -> Transaction {
     let from = selection.from();
     let (line, col) = text.pos_to_line_col(from);
@@ -375,11 +402,12 @@ pub fn newline(text: &impl Lines, selection: Selection, options: &EditOptions<'_
 
     // 纯文本和 Markdown 的 `indent_after` 为空，括号也不参与判断：行文中的括号不是代码结构。
     let start = Some(text.line_start(line));
-    let opens = opens_block(slice.slice(..col), start, before, rest, options);
-    let between_pair = matches!(
-        (before, after),
-        (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
-    );
+    let (opens, literal) = opens_block(slice.slice(..col), start, before, rest, options);
+    let between_pair = !literal
+        && matches!(
+            (before, after),
+            (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
+        );
 
     let mut inserted = String::from(options.line_ending);
     inserted.push_str(&indent);
@@ -479,17 +507,21 @@ fn opens_tag(before: RopeSlice<'_>, rest: RopeSlice<'_>) -> bool {
     }
 }
 
-/// 是否存在未闭合的括号，`before` 是光标之前的一段行内容，`line` 是该行行首的位置。
+/// 返回光标处的括号状态，`before` 是光标之前的一段行内容，`line` 是该行行首的位置。
 ///
-/// 字符串内和行注释之后的括号不计入。逐个字符扫描，不复制这一段。`line` 为 `None` 时不使用
+/// 字符串和注释内的括号不计入。逐个字符扫描，不复制这一段。`line` 为 `None` 时不使用
 /// `options.brackets`。
-fn unclosed_bracket(before: RopeSlice<'_>, line: Option<usize>, options: &EditOptions<'_>) -> bool {
+fn bracket_state(
+    before: RopeSlice<'_>,
+    line: Option<usize>,
+    options: &EditOptions<'_>,
+) -> BracketState {
     let comment = options.line_comment.map_or("", str::trim_end);
-    let mut comment_rest = comment.chars();
-    let comment_first = comment_rest.next();
-    let comment_len = comment_rest.clone().count();
-    let starts_comment = |c: char, rest: &ropey::iter::Chars<'_>| {
-        comment_first == Some(c) && comment_rest.clone().eq(rest.clone().take(comment_len))
+    let (block, block_end) = options.block_comment.unwrap_or_default();
+    // `c` 与其后的字符 `rest` 是否以 `mark` 开头。
+    let starts = |mark: &str, c: char, rest: &ropey::iter::Chars<'_>| {
+        let mut mark = mark.chars();
+        mark.next() == Some(c) && mark.clone().eq(rest.clone().take(mark.count()))
     };
     let len = before.len_chars();
     let mut memo = (options.brackets.zip(line))
@@ -500,30 +532,61 @@ fn unclosed_bracket(before: RopeSlice<'_>, line: Option<usize>, options: &EditOp
         None => Default::default(),
     };
     let mut chars = before.chars_at(at);
+    let mut skip = 0;
     while let Some(c) = chars.next() {
-        if at.is_multiple_of(BRACKET_STEP)
+        if skip == 0
+            && at.is_multiple_of(BRACKET_STEP)
             && let Some((run, _)) = &mut memo
             && run.states.last().is_none_or(|&(last, _)| last < at)
         {
             run.states.push((at, state));
         }
         at += 1;
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if state.comment {
+            if starts(block_end, c, &chars) {
+                state.comment = false;
+                skip = block_end.chars().count() - 1;
+            }
+            continue;
+        }
         match state.quote {
-            Some(_) if state.escaped => state.escaped = false,
-            Some(_) if c == '\\' => state.escaped = true,
+            _ if state.escaped => state.escaped = false,
+            // 字符串之外的反斜杠用于正则表达式：`/\//` 中没有注释。
+            _ if c == '\\' => state.escaped = true,
             Some(q) if c == q => state.quote = None,
             Some(_) => {}
-            None if starts_comment(c, &chars) => break,
+            None if starts(block, c, &chars) => {
+                state.comment = true;
+                skip = block.chars().count() - 1;
+            }
+            None if starts(comment, c, &chars) => {
+                state.comment = true;
+                break;
+            }
             None => match c {
                 '"' | '`' => state.quote = Some(c),
                 '\'' if options.single_quote_string => state.quote = Some(c),
+                // 非单引号字符串语言跳过单字符字面量（如 `'"'`、`'\''`），避免其中的引号误开启字符串；
+                // Rust 生命周期 `'a` 无紧随的右单引号，不受影响。
+                '\'' => {
+                    let mut peek = chars.clone();
+                    match (peek.next(), peek.next(), peek.next()) {
+                        (Some('\\'), Some(_), Some('\'')) => skip = 3,
+                        (Some(ch), Some('\''), _) if ch != '\\' && ch != '\'' => skip = 2,
+                        _ => {}
+                    }
+                }
                 '(' | '[' | '{' => state.depth += 1,
                 ')' | ']' | '}' => state.depth = (state.depth - 1).max(0),
                 _ => {}
             },
         }
     }
-    state.depth > 0
+    state
 }
 
 /// 返回选区覆盖的行范围（起止行号，从 0 起，含两端）。
@@ -541,17 +604,25 @@ pub fn selected_lines(text: &impl Lines, selection: Selection) -> (usize, usize)
 }
 
 /// `before_slice`（行内截至光标处的内容，`before` 是其中最后一个非空白字符）是否开启了一个
-/// 新的缩进块，见 [`newline`] 与 [`indent`]。`line` 的含义见 [`unclosed_bracket`]。
+/// 新的缩进块，以及光标是否在注释或字符串内，见 [`newline`] 与 [`indent`]。`line` 的含义见
+/// [`bracket_state`]。`indent_after` 为空时不区分注释和字符串。
 fn opens_block(
     before_slice: RopeSlice<'_>,
     line: Option<usize>,
     before: Option<char>,
     rest: RopeSlice<'_>,
     options: &EditOptions<'_>,
-) -> bool {
-    before.is_some_and(|c| options.indent_after.contains(&c))
-        || (!options.indent_after.is_empty() && unclosed_bracket(before_slice, line, options))
-        || (options.tag_indent && before == Some('>') && opens_tag(before_slice, rest))
+) -> (bool, bool) {
+    let tag = options.tag_indent && before == Some('>') && opens_tag(before_slice, rest);
+    if options.indent_after.is_empty() {
+        return (tag, false);
+    }
+    let state = bracket_state(before_slice, line, options);
+    let literal = state.literal(rest);
+    let after = before.is_some_and(|c| options.indent_after.contains(&c));
+    // 注释之后的一行仍在未闭合的括号内，字符串中换行则不加缩进；字符串/注释内的标签也不加缩进。
+    let inside = state.depth > 0 && (state.comment || !literal);
+    (((tag || after) && !literal) || inside, literal)
 }
 
 /// 向上查找参考行时最多扫描的空行数，避免在超大空文件里线性扫描。
@@ -581,7 +652,7 @@ fn contextual_indent(
             .chars()
             .take_while(|&c| c == ' ' || c == '\t')
             .collect();
-        let opens = opens_block(slice, None, Some(last), RopeSlice::from(""), options);
+        let (opens, _) = opens_block(slice, None, Some(last), RopeSlice::from(""), options);
         if starts_closing {
             if !opens {
                 dedent_once(&mut target, options);
@@ -773,8 +844,9 @@ pub fn outdent(
 /// 返回切换行注释的事务，语言没有注释时返回 `None`。
 ///
 /// 所有非空行都已注释时取消注释，否则在这些行的最小缩进处加上注释前缀，空行不参与判断，也不加
-/// 注释。覆盖的行都是空行时，在这些行的最小长度处加上注释前缀。语言没有行注释、只有块注释（CSS、
-/// HTML）时改为切换块注释：选中的各行整体包进块注释，已经整体包着时去掉。
+/// 注释。缩进按显示列比较，最小缩进落在某行的制表符中间时取较近的一侧。覆盖的行都是空行时，在
+/// 这些行的最小宽度处加上注释前缀。语言没有行注释、只有块注释（CSS、HTML）时改为切换块注释：选中
+/// 的各行整体包进块注释，已经整体包着时去掉。
 pub fn toggle_comment(
     text: &impl Lines,
     selection: Selection,
@@ -824,13 +896,15 @@ pub fn toggle_comment(
             delta -= count as isize;
         }
     } else {
-        let column = lines
+        let tab_width = options.tab_width.max(1);
+        let cells = lines
             .iter()
-            .map(|&l| text::leading_whitespace(text.line_content(l).slice()))
+            .map(|&l| text::indent_cells(text.line_content(l).slice(), tab_width))
             .min()
             .unwrap_or(0);
 
         for &line in &lines {
+            let column = text::cell_to_col(text.line_content(line).slice(), cells, tab_width);
             let start = (text.line_start(line) as isize + column as isize + delta) as usize;
             changes.push(Change {
                 start,
@@ -1158,55 +1232,68 @@ pub fn insert_lines_above(text: &impl Lines, selection: Selection, lines: &str) 
     )
 }
 
+/// 块内的端点随正文平移。越过最后一行正文的端点表示选到了下一行行首，
+/// 要落在新的换行符之后（或文件末尾），不能沿用原来的 LF / CRLF 长度。
+fn relocate_lines(selection: Selection, end: usize, shift: isize, boundary: usize) -> Selection {
+    let map = |pos: usize| {
+        if pos > end {
+            boundary
+        } else {
+            pos.saturating_add_signed(shift)
+        }
+    };
+    Selection::new(map(selection.anchor), map(selection.head))
+}
+
 /// 返回把当前行（或选区覆盖的行）与上一行（`down` 为真时与下一行）对调的事务，选区随之移动。
 ///
 /// 行与行之间原有的换行符原样保留，不会把 CRLF 改成 LF。已在首行（向上）或末行（向下）时
 /// 返回 `None`。
 pub fn move_lines(text: &impl Lines, selection: Selection, down: bool) -> Option<Transaction> {
-    let (first, last) = selected_lines(text, selection);
+    move_line_block(text, selection, selected_lines(text, selection), down)
+}
 
-    // `neighbor` 是被对调的相邻行（上一行或下一行），`start..end` 是两段合起来的位置范围。
-    let (start, end, inserted, shift) = if down {
-        if last + 1 >= text.line_count() {
-            return None;
-        }
-        let block = text.substring(text.line_start(first), text.line_end(last));
-        let separator = text.substring(text.line_end(last), text.line_start(last + 1));
-        let neighbor = text.substring(text.line_start(last + 1), text.line_end(last + 1));
-        let shift = neighbor.chars().count() + separator.chars().count();
+/// 移动指定的行块（含首末行）。多光标分组可能包含末尾的空行，仅凭合并后的选区无法区分
+/// 该行有光标和上一行的选区止于该行行首这两种情况。
+pub fn move_line_block(
+    text: &impl Lines,
+    selection: Selection,
+    (first, last): (usize, usize),
+    down: bool,
+) -> Option<Transaction> {
+    if (down && last + 1 >= text.line_count()) || (!down && first == 0) {
+        return None;
+    }
+
+    // 交换两段正文，原地保留中间的换行符。boundary 是移动后的下一行行首。
+    let start = text.line_start(first);
+    let end = text.line_end(last);
+    let (left, right, shift, boundary) = if down {
+        let next = text.line_span(last + 1);
+        let next_end = text.line_end(last + 1);
         (
-            text.line_start(first),
-            text.line_end(last + 1),
-            format!("{neighbor}{separator}{block}"),
-            shift as isize,
+            start..end,
+            next.start..next_end,
+            (next_end - end) as isize,
+            next.end,
         )
     } else {
-        if first == 0 {
-            return None;
-        }
-        let neighbor = text.substring(text.line_start(first - 1), text.line_end(first - 1));
-        let separator = text.substring(text.line_end(first - 1), text.line_start(first));
-        let block = text.substring(text.line_start(first), text.line_end(last));
-        let shift = neighbor.chars().count() + separator.chars().count();
-        (
-            text.line_start(first - 1),
-            text.line_end(last),
-            format!("{block}{separator}{neighbor}"),
-            -(shift as isize),
-        )
+        let prev = text.line_start(first - 1)..text.line_end(first - 1);
+        let shift = -((start - prev.start) as isize);
+        let boundary = end - prev.len();
+        (prev, start..end, shift, boundary)
     };
-
-    // 选区停在下一行行首（向下移动、下一行是最后一行）时，平移后会越过文本末尾一个换行符的
-    // 长度。文本总长度不变，限制在末尾之内。
-    let moved = |pos: usize| pos.saturating_add_signed(shift).min(text.end_pos());
+    let mut inserted = text.substring(right.start, right.end);
+    inserted.push_str(&text.substring(left.end, right.start));
+    inserted.push_str(&text.substring(left.start, left.end));
     Some(Transaction::new(
         vec![Change {
-            start,
-            removed: text.substring(start, end),
+            start: left.start,
+            removed: text.substring(left.start, right.end),
             inserted,
         }],
         selection,
-        Selection::new(moved(selection.anchor), moved(selection.head)),
+        relocate_lines(selection, end, shift, boundary),
         EditKind::Other,
     ))
 }
@@ -1219,19 +1306,41 @@ pub fn copy_lines(
     down: bool,
     options: &EditOptions<'_>,
 ) -> Transaction {
-    let (first, last) = selected_lines(text, selection);
-    let block = text.substring(text.line_start(first), text.line_end(last));
+    copy_line_block(
+        text,
+        selection,
+        selected_lines(text, selection),
+        down,
+        options.line_ending,
+    )
+}
+
+/// 复制指定的行块（含首末行），行范围与选区分开传入的原因见 [`move_line_block`]。
+pub fn copy_line_block(
+    text: &impl Lines,
+    selection: Selection,
+    (first, last): (usize, usize),
+    down: bool,
+    line_ending: &str,
+) -> Transaction {
+    let end = text.line_end(last);
+    let block = text.substring(text.line_start(first), end);
 
     let (start, inserted, after) = if down {
         // 插在块末尾：插入「换行 + 块」，选区后移到副本上。
-        let inserted = format!("{}{block}", options.line_ending);
+        let inserted = format!("{line_ending}{block}");
         let offset = inserted.chars().count();
         let after = Selection::new(selection.anchor + offset, selection.head + offset);
-        (text.line_end(last), inserted, after)
+        (end, inserted, after)
     } else {
-        // 插在块之前：插入「块 + 换行」，原行下移；选区位置不变，因此落在上方的副本上。
-        let inserted = format!("{block}{}", options.line_ending);
-        (text.line_start(first), inserted, selection)
+        // 插在块之前：插入「块 + 换行」，选区落在上方的副本上。
+        let inserted = format!("{block}{line_ending}");
+        let boundary = end + line_ending.chars().count();
+        (
+            text.line_start(first),
+            inserted,
+            relocate_lines(selection, end, 0, boundary),
+        )
     };
 
     Transaction::new(
@@ -1242,7 +1351,7 @@ pub fn copy_lines(
         }],
         selection,
         after,
-        EditKind::Other,
+        EditKind::CopyLines { down },
     )
 }
 

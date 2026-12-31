@@ -36,7 +36,8 @@ pub fn reveal_label() -> &'static str {
 ///
 /// # Errors
 ///
-/// 无法启动系统的打开命令（`open`、`rundll32`、`xdg-open`）时返回 `io::Error`。
+/// 无法启动系统的打开命令（`open`、`xdg-open`）或创建后台线程时返回 `io::Error`。Windows 上没有
+/// 对应的应用或文件不存在时由系统提示。
 pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     // 交给本机的程序，只接受本机路径：远端主机上的文件无法由本机的程序打开。
     winc_backend::ensure_local(path)?;
@@ -49,14 +50,20 @@ pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     if cfg!(target_os = "macos") {
         spawn(Command::new("open").arg(path))
     } else if cfg!(windows) {
-        // 不经过 `cmd /C start`：`cmd` 会解释参数中的 `&`、`|`、`%`，网址或文件名中的这些
-        // 字符可以拼出另一条命令。`url.dll` 的 `FileProtocolHandler` 按默认应用打开网址和文件，
-        // 参数原样交给它，不再经过任何解释。
-        spawn(
-            Command::new("rundll32.exe")
-                .arg("url.dll,FileProtocolHandler")
-                .arg(path),
-        )
+        #[cfg(windows)]
+        if !cfg!(test) {
+            // 不经过 `cmd /C start`：`cmd` 会解释参数中的 `&`、`|`、`%`，网址或文件名中的这些
+            // 字符可以拼出另一条命令。外壳的接口原样接收网址和文件的路径，不再经过任何解释。
+            let path = path.to_path_buf();
+            std::thread::Builder::new()
+                .name("winc-open".to_owned())
+                .spawn(move || {
+                    if let Err(e) = crate::windows::shell_open(&path, None) {
+                        eprintln!("winc: 无法用默认应用打开：{e}");
+                    }
+                })?;
+        }
+        Ok(())
     } else {
         spawn(Command::new("xdg-open").arg(path))
     }
@@ -162,6 +169,14 @@ fn check_openable_url(url: &str) -> Result<(), UrlError> {
 /// 链接 `url` 的协议是否在 [`URL_SCHEMES`] 中（不区分大小写）且格式合法。
 pub fn openable_url(url: &str) -> bool {
     check_openable_url(url).is_ok()
+}
+
+/// 在 `text` 中查找所有可打开的 `http://` / `https://` 链接，返回按顺序排列的字节范围。
+pub fn find_http_urls(text: &str) -> Vec<std::ops::Range<usize>> {
+    winc_editor::links::http_url_ranges(text)
+        .into_iter()
+        .filter(|range| openable_url(&text[range.clone()]))
+        .collect()
 }
 
 fn percent_decode_ascii(input: &str) -> String {
@@ -351,10 +366,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
     {
         // WSL 发行版中的路径是网络路径，没有回收站：在发行版内直接删除，不交给系统再询问一次。
         if has_no_trash(path, true) {
-            return remove_many(vec![path.to_path_buf()])
-                .into_iter()
-                .next()
-                .map_or(Ok(()), |(_, result)| result);
+            return winc_backend::fs::remove_all(path);
         }
         crate::windows::move_to_recycle_bin(path)
     }
@@ -370,19 +382,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
 }
 
 /// 批量永久删除 `paths` 中的各项：返回与 `paths` 顺序一致的结果。
-///
-/// Windows 上位于 WSL 发行版中的路径按发行版分组后在发行版内批量删除，避开文件共享无法删除
-/// Linux 符号链接的问题，同时减少跨系统往返。其余路径经 `winc_backend::fs::remove_all` 删除。
 pub fn remove_many(paths: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, io::Result<()>)> {
-    if !cfg!(windows) {
-        return paths
-            .into_iter()
-            .map(|path| {
-                let result = winc_backend::fs::remove_all(&path);
-                (path, result)
-            })
-            .collect();
-    }
     paths
         .into_iter()
         .map(|path| {
@@ -393,8 +393,7 @@ pub fn remove_many(paths: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, i
 }
 
 /// 批量把路径移到系统废纸篓（远端路径和 WSL 路径直接删除）：Windows 上使用默认废纸篓时，
-/// WSL 路径按发行版批量删除，多个本机路径走单次 `SHFileOperationW` 批量调用，避免大批量回滚或
-/// 删除时按文件逐个弹窗确认。
+/// 多个本机路径走单次 `SHFileOperationW` 调用，避免逐个弹窗确认。
 pub fn trash_many(
     paths: Vec<std::path::PathBuf>,
     trash: fn(&Path) -> io::Result<()>,
@@ -402,20 +401,14 @@ pub fn trash_many(
     #[cfg(windows)]
     if std::ptr::fn_addr_eq(trash, move_to_trash as fn(&Path) -> io::Result<()>) {
         let mut results = Vec::new();
-        let mut wsl_paths = Vec::new();
         let mut local_batch = Vec::new();
         for path in paths {
-            if winc_backend::is_remote(&path) {
+            if has_no_trash(&path, true) {
                 let res = winc_backend::fs::remove_all(&path);
                 results.push((path, res));
-            } else if has_no_trash(&path, true) {
-                wsl_paths.push(path);
             } else {
                 local_batch.push(path);
             }
-        }
-        if !wsl_paths.is_empty() {
-            results.extend(remove_many(wsl_paths));
         }
         if !local_batch.is_empty() {
             match crate::windows::move_all_to_recycle_bin(&local_batch) {
@@ -535,6 +528,33 @@ pub(crate) fn is_gone(path: &Path) -> bool {
         && winc_backend::fs::symlink_metadata(path).is_err_and(|e| winc_backend::fs::is_absent(&e))
 }
 
+/// 启动时能否确定最近列表中的本机路径已不存在。网络路径不探测，磁盘未挂载时保留记录。
+pub(crate) fn missing_recent(path: &Path) -> bool {
+    if !path.is_absolute() || winc_backend::names_host(&path.to_string_lossy()) || !is_gone(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    if !path.ancestors().last().is_some_and(Path::is_dir) {
+        return false;
+    }
+    // 外接磁盘卸载后挂载点可能仍在。常用挂载目录下，最近的现有上级目录应在另一文件系统上。
+    #[cfg(unix)]
+    for root in ["/Volumes", "/media", "/run/media", "/mnt"] {
+        if path.starts_with(root) {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(base) = std::fs::metadata(root) else {
+                return false;
+            };
+            return path
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| std::fs::metadata(dir).ok())
+                .is_some_and(|dir| dir.dev() != base.dev());
+        }
+    }
+    true
+}
+
 /// 在外部终端中打开 `dir`。
 ///
 /// `app` 是配置中指定的终端程序。未指定时 macOS 用系统自带的终端应用，Windows 用 `cmd.exe`，
@@ -554,7 +574,16 @@ pub fn open_terminal(dir: &Path, app: Option<&str>) -> io::Result<()> {
     } else if cfg!(windows) {
         let (args, cwd) = windows_terminal(dir, app);
         let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]).args(args);
+        command.args(["/C", "start", ""]);
+        // 标准库只给含空白的参数加引号，`cmd` 会把引号外的 `&` 等字符当作命令分隔符。
+        for arg in args {
+            #[cfg(windows)]
+            if arg.contains(['&', '|', '<', '>', '^', '(', ')']) {
+                std::os::windows::process::CommandExt::raw_arg(&mut command, format!("\"{arg}\""));
+                continue;
+            }
+            command.arg(arg);
+        }
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
